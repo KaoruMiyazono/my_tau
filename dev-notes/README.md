@@ -4,6 +4,7 @@
 
 ## 当前方向
 
+- [`bot-c22a-summary-generation.md`](bot-c22a-summary-generation.md)：C2.2a 独立摘要请求、完整材料审计、预算/取消、未发布用量记录与 v2 检查点；此切片还不开放 Telegram 命令。
 - [`bot-c21-context-projection.md`](bot-c21-context-projection.md)：C2.1 完整历史/模型投影、SDK 显式摘要检查点、工具边界、原子提交/取消与重启；复用 Pi/Tau 思路，不接摘要模型或 Telegram `/compact`。
 - [`bot-d1-safe-diagnostics.md`](bot-d1-safe-diagnostics.md)：D1 脱敏诊断：稳定请求编号、最近确认阶段、错误分类和 HTTP 状态；失败回复/状态/投递关联，不改重试、不改账本格式；Git 基线与开发记录。
 - [`bot-cache-usage.md`](bot-cache-usage.md)：缓存字段上报标记、最近/累计用量与部分覆盖加权命中率；区分明确零值和未知，不改旧日志、不额外调模型。

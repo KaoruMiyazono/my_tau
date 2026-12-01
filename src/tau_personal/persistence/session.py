@@ -6,9 +6,10 @@ import asyncio
 from collections.abc import Callable
 from os import SEEK_END
 from pathlib import Path
+from typing import cast
 
 from tau_agent.events import AgentEvent, MessageEndEvent
-from tau_agent.messages import AgentMessage, AssistantMessage, ToolResultMessage
+from tau_agent.messages import AgentMessage, AssistantMessage, ToolResultMessage, Usage
 from tau_agent.session import (
     CompactionEntry,
     CustomEntry,
@@ -21,6 +22,7 @@ from tau_agent.session import (
     SessionStorage,
 )
 from tau_agent.tool_history import repair_tool_history
+from tau_agent.types import JSONValue
 from tau_personal.persistence.projection import (
     CompactionPlan,
     compaction_batch,
@@ -28,6 +30,12 @@ from tau_personal.persistence.projection import (
     plan_compaction,
     projected_messages,
     validate_compaction,
+)
+from tau_personal.persistence.summary import (
+    SUMMARY_NAMESPACE,
+    SummaryFinish,
+    SummaryStart,
+    summary_attempts,
 )
 
 
@@ -115,6 +123,49 @@ class SessionJournal:
     def compaction_count(self) -> int:
         return sum(isinstance(entry, CompactionEntry) for entry in self._entries)
 
+    @property
+    def accounting_messages(self) -> tuple[AgentMessage, ...]:
+        result: list[AgentMessage] = []
+        for entry in self._entries:
+            if isinstance(entry, MessageEntry):
+                result.append(entry.message.model_copy(deep=True))
+            elif (
+                isinstance(entry, CustomEntry)
+                and entry.namespace == SUMMARY_NAMESPACE
+                and entry.data.get("phase") == "finished"
+            ):
+                result.append(SummaryFinish.model_validate(entry.data).accounting_message())
+        return tuple(result)
+
+    @property
+    def summary_count(self) -> int:
+        return len(summary_attempts(self._entries))
+
+    async def start_summary(self, start: SummaryStart) -> str:
+        if self._pending or self.error is not None or self._publishing:
+            raise SessionPersistenceError("Summary accounting is unavailable")
+        if start.source_head_id != self._entries[-1].id:
+            raise ValueError("Summary checkpoint is stale")
+        entry = CustomEntry(
+            namespace=SUMMARY_NAMESPACE,
+            data=cast(dict[str, JSONValue], start.model_dump(mode="json")),
+        )
+        self._queue(entry)
+        await self.flush()
+        return entry.id
+
+    async def finish_summary(self, finish: SummaryFinish) -> None:
+        attempt = summary_attempts(self._entries).get(finish.attempt_id)
+        if attempt is None or attempt.finish is not None:
+            raise SessionPersistenceError("Summary attempt cannot be settled twice")
+        self._queue(
+            CustomEntry(
+                namespace=SUMMARY_NAMESPACE,
+                data=cast(dict[str, JSONValue], finish.model_dump(mode="json")),
+            )
+        )
+        await self.flush()
+
     def plan_compaction(self, first_kept_entry_id: str) -> CompactionPlan:
         if self._pending or self.error is not None or self._publishing:
             raise SessionPersistenceError("Resolve pending session writes before planning")
@@ -127,6 +178,8 @@ class SessionJournal:
         *,
         tokens_before: int,
         validate_projection: Callable[[tuple[AgentMessage, ...]], None],
+        attempt_id: str | None = None,
+        usage: Usage | None = None,
     ) -> CompactionEntry:
         """Publish one atomic checkpoint, reconciling cancellation/lost ACKs once.
 
@@ -136,7 +189,14 @@ class SessionJournal:
         """
         if self._pending or self.error is not None or self._publishing:
             raise SessionPersistenceError("Session is unavailable for compaction")
-        batch = compaction_batch(self._entries, plan, summary, tokens_before=tokens_before)
+        batch = compaction_batch(
+            self._entries,
+            plan,
+            summary,
+            tokens_before=tokens_before,
+            attempt_id=attempt_id,
+            usage=usage,
+        )
         validate_projection(projected_messages([*self._entries, *batch]))
         self._publishing = True
         try:
@@ -182,6 +242,11 @@ class SessionJournal:
         """Resolve old writes and crash-tail repairs before admitting new input."""
         await self.flush()
         self._validate()
+        for attempt_id, attempt in summary_attempts(self._entries).items():
+            if attempt.finish is None:
+                await self.finish_summary(
+                    SummaryFinish(attempt_id=attempt_id, status="interrupted")
+                )
         messages = self.history_messages
         repair = repair_tool_history(messages)
         if repair.changed:
@@ -289,12 +354,18 @@ class SessionJournal:
                     except ValueError as exc:
                         raise self._reject("Invalid personal compaction checkpoint") from exc
                 elif isinstance(entry, CustomEntry):
-                    if not isinstance(entries[index - 1], CompactionEntry):
+                    if entry.namespace != SUMMARY_NAMESPACE and not isinstance(
+                        entries[index - 1], CompactionEntry
+                    ):
                         raise self._reject("Unpaired compaction checkpoint receipt")
                 elif not isinstance(entry, MessageEntry | ModelChangeEntry):
                     raise self._reject("Unsupported personal-agent session entry")
             seen.add(entry.id)
             previous_id = entry.id
+        try:
+            summary_attempts(entries, validate_sources=True)
+        except ValueError as exc:
+            raise self._reject("Invalid summary accounting history") from exc
 
     def _reject(self, message: str) -> SessionPersistenceError:
         error = SessionPersistenceError(message)

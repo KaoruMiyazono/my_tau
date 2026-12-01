@@ -17,6 +17,7 @@ src/tau_personal/
   runtime/
     __init__.py
     agent.py                   # Harness 封装、预算、事件消费与取消
+    compaction.py              # C2.2a：摘要材料、预算上限与安全结果
     context.py                 # C1：Tau 粗估复用、只读用量与逐请求预算门禁
     diagnostics.py             # D1：固定分类、结构化状态码与安全请求诊断
     usage.py                   # 供应商缓存用量：上报来源校验、只读汇总与展示
@@ -27,6 +28,7 @@ src/tau_personal/
     __init__.py
     session.py                 # SessionJournal、标准 entry、恢复与提交协调
     projection.py              # C2.1：来源计划、完整跨度、摘要投影与检查点校验
+    summary.py                 # C2.2a：摘要尝试、来源审计与 usage 元数据
   channels/
     __init__.py
     telegram/

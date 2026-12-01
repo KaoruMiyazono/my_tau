@@ -125,8 +125,9 @@ Optionally set `model.context_window_tokens` and `model.max_output_tokens` in TO
 unknown capacity stays explicitly unknown and retains the original character guard.
 Authoritative history is never deleted. [C2.1 projection foundations](dev-notes/bot-c21-context-projection.md)
 now support SDK-only publication of explicitly supplied summary text with restart-safe checkpoints;
-full history and cache accounting stay intact. No summary model, automatic compaction or Telegram
-`/compact` command is enabled. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
+full history and cache accounting stay intact. [C2.2a summary generation](dev-notes/bot-c22a-summary-generation.md)
+adds a bounded one-shot SDK `compact()` call with tool-free material and durable attempt usage.
+Automatic compaction and the Telegram `/compact` entry are not enabled in this slice. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
 keeps model-generated manual/automatic compaction as separate future slices.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest
 response and session-known totals, distinguishing explicit zeros from missing data.

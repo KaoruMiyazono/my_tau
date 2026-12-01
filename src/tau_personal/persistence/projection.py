@@ -8,9 +8,10 @@ from dataclasses import dataclass, field
 
 from pydantic import TypeAdapter
 
-from tau_agent.messages import AgentMessage, AssistantMessage, UserMessage
+from tau_agent.messages import AgentMessage, AssistantMessage, Usage, UserMessage
 from tau_agent.session import CompactionEntry, CustomEntry, MessageEntry, SessionEntry, SessionState
 from tau_agent.tool_history import repair_tool_history
+from tau_agent.types import JSONValue
 
 RECEIPT_NAMESPACE = "tau.personal.compaction"
 MAX_SUMMARY_CHARS = 32_000
@@ -125,6 +126,8 @@ def compaction_batch(
     summary: str,
     *,
     tokens_before: int,
+    attempt_id: str | None = None,
+    usage: Usage | None = None,
 ) -> tuple[CompactionEntry, CustomEntry]:
     if plan != plan_compaction(entries, plan.first_kept_entry_id):
         raise ValueError("Compaction plan is stale or belongs to another session")
@@ -137,6 +140,7 @@ def compaction_batch(
         summary=SUMMARY_NOTICE + summary.strip(),
         first_kept_entry_id=plan.first_kept_entry_id,
         tokens_before=tokens_before,
+        usage=usage,
     )
     receipt = CustomEntry(
         parent_id=entry.id,
@@ -149,6 +153,10 @@ def compaction_batch(
             "source_entry_ids": list(plan.source_entry_ids),
         },
     )
+    if attempt_id is not None:
+        receipt.data["version"] = 2
+        receipt.data["attempt_id"] = attempt_id
+        validate_compaction(entries, entry, receipt)
     return entry, receipt
 
 
@@ -166,25 +174,52 @@ def validate_compaction(
         or type(entry.tokens_before) is not int
         or entry.tokens_before < 0
         or any(
-            value is not None
-            for value in (entry.usage, entry.provider, entry.model, entry.response_provider)
+            value is not None for value in (entry.provider, entry.model, entry.response_provider)
         )
     ):
         raise ValueError("Unsupported personal compaction record")
     plan = plan_compaction(prefix, entry.first_kept_entry_id)
+    if isinstance(receipt, CustomEntry) and receipt.data.get("version") == 2:
+        from tau_personal.persistence.summary import summary_attempts
+
+        attempt_id = receipt.data.get("attempt_id")
+        attempts = summary_attempts(prefix, validate_sources=True)
+        attempt = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
+        if (
+            attempt is None
+            or attempt.finish is None
+            or attempt.finish.status != "response"
+            or attempt.start.first_kept_entry_id != plan.first_kept_entry_id
+            or attempt.start.source_entry_ids != list(plan.source_entry_ids)
+            or entry.usage != attempt.finish.usage
+            or hashlib.sha256(entry.summary[len(SUMMARY_NOTICE) :].encode()).hexdigest()
+            != attempt.finish.output_digest
+            or len(prefix) < 2
+            or prefix[-2].id != attempt.entry.id
+            or not isinstance(prefix[-1], CustomEntry)
+            or prefix[-1].data.get("attempt_id") != attempt_id
+        ):
+            raise ValueError("Generated compaction does not match its recorded attempt")
+        expected_version = 2
+    else:
+        if entry.usage is not None:
+            raise ValueError("Manual checkpoint cannot claim summary model usage")
+        expected_version = 1
+    expected_data: dict[str, JSONValue] = {
+        "version": expected_version,
+        "compaction_id": entry.id,
+        "source_head_id": plan.head_id,
+        "source_digest": plan.source_digest,
+        "source_entry_ids": list(plan.source_entry_ids),
+    }
+    if expected_version == 2:
+        expected_data["attempt_id"] = attempt_id
     if (
         not isinstance(receipt, CustomEntry)
         or receipt.namespace != RECEIPT_NAMESPACE
         or receipt.parent_id != entry.id
         or entry.parent_id != plan.head_id
         or type(receipt.data.get("version")) is not int
-        or receipt.data
-        != {
-            "version": 1,
-            "compaction_id": entry.id,
-            "source_head_id": plan.head_id,
-            "source_digest": plan.source_digest,
-            "source_entry_ids": list(plan.source_entry_ids),
-        }
+        or receipt.data != expected_data
     ):
         raise ValueError("Incomplete or inconsistent compaction checkpoint")

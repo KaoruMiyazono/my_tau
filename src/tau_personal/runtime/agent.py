@@ -8,15 +8,45 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
-from tau_agent.harness import AgentHarness, AgentHarnessConfig, EventListener
-from tau_agent.messages import AgentMessage, UserMessage
+from tau_agent.harness import (
+    AgentHarness,
+    AgentHarnessConfig,
+    EventListener,
+    SimpleCancellationToken,
+)
+from tau_agent.messages import AgentMessage, AssistantMessage, UserMessage
 from tau_agent.provider import CancellationToken, ModelProvider
+from tau_agent.provider_events import (
+    AssistantDoneEvent,
+    AssistantErrorEvent,
+    TextDeltaEvent,
+    ToolCallDeltaEvent,
+    ToolCallEndEvent,
+    ToolCallStartEvent,
+)
 from tau_agent.session import CompactionEntry, SessionStorage
 from tau_agent.turns import AgentTurnContext
 from tau_coding.tools import ImageSupportState, create_coding_tools
-from tau_personal.persistence.projection import CompactionPlan
+from tau_personal.persistence.projection import MAX_SUMMARY_CHARS, CompactionPlan
 from tau_personal.persistence.session import SessionJournal, SessionPersistenceError
+from tau_personal.persistence.summary import (
+    ReportedUsage,
+    SummaryFinish,
+    SummaryStart,
+    usable_usage,
+)
+from tau_personal.runtime.compaction import (
+    MAX_SUMMARY_INPUT_CHARS,
+    MAX_SUMMARY_INPUT_TOKENS,
+    SUMMARY_SYSTEM,
+    CompactionRejected,
+    CompactionResult,
+    SummaryModelError,
+    digest,
+    summary_material,
+)
 from tau_personal.runtime.context import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     ContextBudget,
@@ -26,6 +56,7 @@ from tau_personal.runtime.context import (
 from tau_personal.runtime.context import (
     ContextLimitError as ContextLimitError,
 )
+from tau_personal.runtime.diagnostics import model_diagnostic
 from tau_personal.runtime.usage import SessionCacheUsage, collect_cache_usage
 
 DEFAULT_SYSTEM_PROMPT = """你是用户的个人编程学习助手，帮助用户阅读和理解 Tau 源码。
@@ -79,6 +110,7 @@ class PersonalAgent:
             raise ValueError("cwd must be an existing directory")
 
         self._config = config
+        self._provider = provider
         self._context_budget = ContextBudget(config.context_window_tokens, config.max_output_tokens)
         self._context_provider = ContextBudgetProvider(provider, self._context_budget)
         self.cwd = cwd
@@ -99,6 +131,8 @@ class PersonalAgent:
         self._run_task: asyncio.Task[None] | None = None
         self._compaction_task: asyncio.Task[CompactionEntry] | None = None
         self._journal: SessionJournal | None = None
+        self._summary_task: asyncio.Task[CompactionResult] | None = None
+        self._summary_signal: SimpleCancellationToken | None = None
 
     @classmethod
     async def load(
@@ -168,7 +202,13 @@ class PersonalAgent:
     @property
     def cache_usage(self) -> SessionCacheUsage:
         """Provider-reported cache statistics, independent of context estimates."""
-        return collect_cache_usage(self.history_messages)
+        messages = self._journal.accounting_messages if self._journal is not None else self.messages
+        usage = collect_cache_usage(messages)
+        return SessionCacheUsage(usage.records, self.summary_attempt_count)
+
+    @property
+    def summary_attempt_count(self) -> int:
+        return self._journal.summary_count if self._journal is not None else 0
 
     @property
     def last_context_request(self) -> ContextUsage | None:
@@ -177,11 +217,15 @@ class PersonalAgent:
 
     @property
     def is_running(self) -> bool:
-        return self._run_task is not None or self._compaction_task is not None
+        return (
+            self._run_task is not None
+            or self._compaction_task is not None
+            or self._summary_task is not None
+        )
 
     @property
     def is_compacting(self) -> bool:
-        return self._compaction_task is not None
+        return self._compaction_task is not None or self._summary_task is not None
 
     def plan_compaction(self, first_kept_entry_id: str) -> CompactionPlan:
         """Read-only SDK preparation; no model calls, repairs or automatic cut choice."""
@@ -227,6 +271,196 @@ class PersonalAgent:
             if cancelled:
                 raise asyncio.CancelledError
 
+    async def compact(self) -> CompactionResult:
+        """One explicit summary attempt; caller/Worker owns serialization, no retry."""
+        if self.is_running:
+            raise RuntimeError("Agent is busy")
+        if self._journal is None:
+            raise ValueError("Compaction requires a persistent session")
+        self._summary_signal = SimpleCancellationToken()
+        task = asyncio.create_task(self._compact(), name="tau-personal-summary")
+        self._summary_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if not task.done():
+                self.cancel()
+            cleanup = asyncio.gather(task, return_exceptions=True)
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if self._journal.error is None:
+                self._harness.replace_messages(self._journal.messages)
+            self._summary_task = None
+            self._summary_signal = None
+            if cancelled:
+                raise asyncio.CancelledError
+
+    async def _compact(self) -> CompactionResult:
+        journal = self._journal
+        assert journal is not None
+        await journal.prepare(model=self._config.model.strip())
+        self._harness.replace_messages(journal.messages)
+        plan = None
+        for entry_id, message in reversed(
+            tuple(zip(self.context_entry_ids, self.messages, strict=True))
+        ):
+            if isinstance(message, UserMessage):
+                try:
+                    plan = journal.plan_compaction(entry_id)
+                except ValueError:
+                    continue
+                break
+        if plan is None:
+            raise CompactionRejected("no_boundary")
+        material, omitted = summary_material(plan)
+        summary_messages: list[AgentMessage] = [UserMessage(content=material)]
+        estimate = self._context_budget.estimate(
+            system=SUMMARY_SYSTEM, messages=summary_messages, tools=[]
+        )
+        if (
+            estimate.state == "over_limit"
+            or estimate.total_tokens > MAX_SUMMARY_INPUT_TOKENS
+            or len(material) > MAX_SUMMARY_INPUT_CHARS
+        ):
+            raise CompactionRejected("input_budget")
+        before = self.context_usage.total_tokens
+        retained = len(self.messages) - len(plan.source_entry_ids)
+        attempt_id = await journal.start_summary(
+            SummaryStart(
+                first_kept_entry_id=plan.first_kept_entry_id,
+                source_head_id=plan.head_id,
+                source_digest=plan.source_digest,
+                source_entry_ids=list(plan.source_entry_ids),
+                payload_digest=digest(SUMMARY_SYSTEM + "\n" + material),
+                omitted_thinking_ids=list(omitted),
+                model=self._config.model.strip(),
+                input_tokens_estimate=estimate.total_tokens,
+                input_chars=len(material),
+                output_reserve=self._config.max_output_tokens,
+            )
+        )
+        last: AssistantMessage | None = None
+        status: Literal[
+            "response", "model_error", "cancelled", "timeout", "failed", "interrupted"
+        ] = "failed"
+        output_digest = None
+        text = ""
+        seen_tool = False
+        streamed_chars = 0
+        try:
+            async with asyncio.timeout(self._config.run_timeout_seconds):
+                stream = self._provider.stream_response(
+                    model=self._config.model.strip(),
+                    system=SUMMARY_SYSTEM,
+                    messages=summary_messages,
+                    tools=[],
+                    signal=self._summary_signal,
+                    session_id=attempt_id,
+                )
+                try:
+                    async for event in stream:
+                        if isinstance(
+                            event, ToolCallStartEvent | ToolCallDeltaEvent | ToolCallEndEvent
+                        ):
+                            seen_tool = True
+                        if isinstance(event, TextDeltaEvent):
+                            streamed_chars += len(event.delta)
+                            if streamed_chars > MAX_SUMMARY_CHARS:
+                                raise CompactionRejected("output")
+                        if isinstance(event, AssistantDoneEvent | AssistantErrorEvent):
+                            if last is not None:
+                                raise CompactionRejected("output")
+                            last = (
+                                event.message
+                                if isinstance(event, AssistantDoneEvent)
+                                else event.error
+                            ).model_copy(deep=True)
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
+            if last is not None and last.stop_reason in {"error", "aborted"}:
+                diagnostic = model_diagnostic("0" * 64, last)
+                raise SummaryModelError(diagnostic.category, diagnostic.http_status)
+            if (
+                last is None
+                or last.stop_reason != "stop"
+                or last.tool_calls
+                or seen_tool
+                or not last.text.strip()
+                or len(last.text) > MAX_SUMMARY_CHARS
+                or last.usage.output > self._config.max_output_tokens
+            ):
+                raise CompactionRejected("output")
+            text = last.text.strip()
+            output_digest = digest(text)
+            status = "response"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except TimeoutError:
+            status = "timeout"
+            raise
+        except (CompactionRejected, SummaryModelError):
+            status = "model_error"
+            raise
+        finally:
+            record = collect_cache_usage([last]).records[0] if last is not None else None
+            finish = SummaryFinish(
+                attempt_id=attempt_id,
+                status=status,
+                output_digest=output_digest,
+                usage=usable_usage(last.usage) if last is not None else None,
+                reported=ReportedUsage(
+                    input_tokens=record.input_tokens if record else None,
+                    output_tokens=record.output_tokens if record else None,
+                    cache_read=record.cache_read if record else None,
+                    cache_write=record.cache_write if record else None,
+                ),
+            )
+            saving = asyncio.create_task(journal.finish_summary(finish))
+            cancelled = False
+            while not saving.done():
+                try:
+                    await asyncio.shield(saving)
+                except asyncio.CancelledError:
+                    cancelled = True
+            saving.result()
+            if cancelled:
+                raise asyncio.CancelledError
+        fresh = journal.plan_compaction(plan.first_kept_entry_id)
+        if (
+            fresh.source_entry_ids != plan.source_entry_ids
+            or fresh.messages_to_summarize != plan.messages_to_summarize
+        ):
+            raise CompactionRejected("not_smaller")
+        try:
+            entry = await journal.publish_compaction(
+                fresh,
+                text,
+                tokens_before=before,
+                validate_projection=self._validate_compacted_context,
+                attempt_id=attempt_id,
+                usage=finish.usage,
+            )
+        except ValueError:
+            raise CompactionRejected("not_smaller") from None
+        self._harness.replace_messages(journal.messages)
+        return CompactionResult(
+            entry.id,
+            attempt_id,
+            before,
+            self.context_usage.total_tokens,
+            len(plan.source_entry_ids),
+            retained,
+            len(omitted),
+        )
+
     def _validate_compacted_context(self, messages: tuple[AgentMessage, ...]) -> None:
         self._check_context(messages)
         usage = self._context_budget.estimate(
@@ -249,7 +483,9 @@ class PersonalAgent:
         # interrupted-tool repair events to persistence subscribers in teardown.
         if self._run_task is not None:
             self._harness.cancel()
-        task = self._run_task if self._run_task is not None else self._compaction_task
+        if self._summary_signal is not None:
+            self._summary_signal.cancel()
+        task = self._run_task or self._summary_task or self._compaction_task
         if task is not None and not task.done() and not task.cancelling():
             task.cancel()
 

@@ -44,6 +44,7 @@ class CacheUsageRecord:
 @dataclass(frozen=True, slots=True)
 class SessionCacheUsage:
     records: tuple[CacheUsageRecord, ...] = ()
+    summary_attempts: int = 0
 
     @property
     def known_reads(self) -> int:
@@ -86,9 +87,13 @@ class SessionCacheUsage:
             "unknown": "（元数据不可确认）",
         }[last.source]
         missing = "未报告" if last.source == "reported" else "未知"
+        title = (
+            f"用量/缓存（业务响应与摘要尝试，摘要已登记 {self.summary_attempts} 次）：\n"
+            if self.summary_attempts
+            else "用量/缓存（当前助手响应记录，独立于上下文粗估）：\n"
+        )
         return (
-            "用量/缓存（当前助手响应记录，独立于上下文粗估）：\n"
-            f"最近{label}：输入 {_number(last.input_tokens, missing)}"
+            title + f"最近{label}：输入 {_number(last.input_tokens, missing)}"
             f" / 输出 {_number(last.output_tokens, missing)}；"
             f"缓存读取 {_number(last.cache_read, missing)}"
             f" / 写入 {_number(last.cache_write, missing)} tokens；"
