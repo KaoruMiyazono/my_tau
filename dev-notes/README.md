@@ -1,42 +1,52 @@
-# Tau dev notes (contributor build-log)
+# my_tau 开发笔记
 
-These are the internal, phase-by-phase build journals and design records for Tau.
-They are **not** published on the docs site — they live here for contributors who
-want to trace how the system was assembled.
+本目录保留二开计划、核心设计和必要的上游参考。历史设计只解释背景，行为以当前源码和测试为准。
 
-User-facing documentation lives in `website/content/` and is published at
-<https://twotimespi.dev/>.
+## 当前方向
 
-## Contents
+- [`bot-cache-usage.md`](bot-cache-usage.md)：缓存字段上报标记、最近/累计用量与部分覆盖加权命中率；区分明确零值和未知，不改旧日志、不额外调模型。
+- [`bot-c1-context-budget.md`](bot-c1-context-budget.md)：已实现 Tau 字符粗估复用、逐 Provider 请求预算检查、可选窗口/回复配置与 `/status`；不压缩、不删历史。
+- [`bot-next-vibe-coding-policy.md`](bot-next-vibe-coding-policy.md)：下一阶段开发政策，借鉴 Akashic 的非破坏性投影、owner 与行为证据；先预算/诊断，再手动与自动压缩。
+- [`bot-code-layout.md`](bot-code-layout.md)：按 application/runtime/persistence/channels 整理源码，模块迁移表、导入规则与行为不变证据。
+- [`bot-config-file.md`](bot-config-file.md)：推荐启动方式：单个私有 TOML 填值、`--config` 显式加载、路径与优先级、秘密保护及 Akashic 参考取舍。
+- [`bot-vibe-coding-plan.md`](bot-vibe-coding-plan.md)：`bot` 分支 personal agent 执行计划；G0–G4 与 G5 离线验收已完成；用户已反馈启动可用，系统性实机验收仍待补齐。
+- [`bot-g1-harness.md`](bot-g1-harness.md)：事件驱动核心、Tau 四工具复用、取消与超时、离线验证和已知限制。
+- [`bot-g2-sessions.md`](bot-g2-sessions.md)：标准 SessionEntry + JSONL 事件订阅持久化、恢复、会话映射、新会话、失败处理与上下文限制。
+- [`bot-g3-worker.md`](bot-g3-worker.md)：有界队列、取消控制、持久去重、请求故障隔离、worker 监督与停机。
+- [`bot-g4-telegram.md`](bot-g4-telegram.md)：Telegram 配置与启动、白名单、官方协议核对、命令、inbox/outbox 与离线验证。
+- [`bot-g4-learning-guide.md`](bot-g4-learning-guide.md)：G4 源码学习路线；逐步追踪消息、工具与回复，理解状态机、去重、取消、异步关闭和测试，并附练习。
+- [`bot-g5-acceptance.md`](bot-g5-acceptance.md)：真实四工具离线端到端验收、权限边界、取消/恢复证据、全量测试与实机清单。
 
-- `design/` — high-level design docs written alongside the build:
-  - `00-roadmap.md` — phased roadmap
-  - `01-architecture.md` — the three-layer split
-  - `02-agent-loop.md` — agent loop responsibilities
-  - `03-tools.md` — built-in tool design
-  - `04-sessions.md` — session tree / persistence design
-  - `05-core-types-and-events.md` — provider-neutral types and events
-  - `project-trust.md` — researched, implementation-ready project-trust design
-    (design only; enforcement is not implemented)
-  - `agent-loop.md`, `harness.md` — harness/loop reference notes
-- `architecture/` — per-phase implementation notes (`phase-1` … `phase-24`, plus
-  hardening and feature notes). Each answers: what was added, why it exists, how
-  later phases use it.
-- `adr/` — architecture decision records.
-- `catalog-model-safety.md` — checklist for adding providers and models to the built-in catalog safely.
-- `google-stream-completion.md` — why native Google streams require an explicit
-  `finishReason` before Tau reports successful completion.
-- `startup-thinking-level-fallback.md` — why startup resolves a valid thinking
-  level per model instead of assuming the global `medium` default.
-- `models-dev-catalog.md` — Pi-compatible build-time models.dev catalog
-  generation, offline fallback, and snapshot refresh workflow.
-- `llama-cpp-phase-5.md` — built-in llama.cpp connection, safe state, `/local`,
-  failure handling, and Phase 5 validation.
-- `architecture/phase-6-local-inference-hardening.md` — second-backend contract
-  validation, lifecycle hardening, migration, and security decisions.
-- `tui-latency-fixes.md` — profiled causes of slow prompt echo and startup, and
-  the stamp-validated caches and scheduling changes that fixed them.
-- `tui-transcript-spacing-and-tool-runs.md` — the uniform one-blank-line block
-  rhythm, invisible whitespace-only blocks, and same-tool run continuation.
+## 保留的上游参考
 
-The roadmap is tracked in [GitHub issue #1](https://github.com/huggingface/tau/issues/1).
+- [`design/`](design/)：分层、Agent loop、工具、会话、Harness、信任边界等设计背景；不自动代表现状。
+- [`architecture/`](architecture/)：核心模块与开发阶段的实现记录，供追调用链时参考。
+- [`adr/`](adr/)：已有架构决策。
+- [`push-based-persistence.md`](push-based-persistence.md)：Harness 事件订阅与持久化接线。
+- [`tool-history-recovery.md`](tool-history-recovery.md)：工具调用历史恢复。
+- [`tool-turn-finalization.md`](tool-turn-finalization.md)：工具结果与 turn 终结规则，仍被内置文档引用。
+- [`release-process.md`](release-process.md)：上游发布背景，仍被 CONTRIBUTING 引用；不是本项目的发布授权。
+
+用户文档继续保留在 [`website/content/`](../website/content/)；源码、测试和文档站没有因为目录瘦身而移除。
+
+## 本轮精简范围
+
+在 `bot` 分支移除未被保留内容引用的根层单项功能日志，以及：
+
+- 根目录独立宣传页 `landing.html`；保留实际文档站。
+- 上游专用的多模态验证 `TODO.md`；同步调整原有文档引用，不把它当成本分支任务。
+- `plans/602-built-in-local-inference.md`：上游本地推理实施计划，不作为 personal-agent 的执行计划。
+- 空的 `push-test.txt`。
+
+保留所有业务源码、测试、许可证、依赖锁文件、开发配置、CI、示例、当前 Bot 计划，以及上述架构参考。清理轮没有改动现有 `AGENTS.md` 工作区内容，也没有进行 Bot 编码；后续实现进度以上方执行计划为准。
+
+## 如何查看已删材料
+
+被删文件均为 Git 已跟踪且删除前未修改的文件，可以在清理前的基线 `3931dc8` 中查看。例如：
+
+```bash
+git show 3931dc8:dev-notes/catalog-model-safety.md
+git show 3931dc8:plans/602-built-in-local-inference.md
+```
+
+这里只提供只读查看方式；恢复文件、切分支或提交前，仍先检查工作区，避免覆盖新的本地修改。Git 中保留历史并不等于任意未提交文件都有备份。

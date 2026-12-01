@@ -27,3 +27,8 @@ website/.astro/
 .firecrawl/
 # Local scratch tooling
 scripts/analyze_session.py
+
+# Personal Telegram secrets and local backups (public template is separate)
+/tau-personal.toml*
+/.tau-personal.toml*
+/#tau-personal.toml#

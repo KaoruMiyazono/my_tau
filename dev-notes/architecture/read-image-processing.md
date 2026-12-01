@@ -66,8 +66,8 @@ because tool-result image placement differs across APIs.
    to Pi's terminal-image protocol renderer, so the TUI continues to show the
    textual status. A custom widget or third-party integration can be evaluated
    separately without changing the tool-result contract.
-7. Keep live credential checks outside CI. `TODO.md` retains the provider/model
-   validation matrix follow-up.
+7. Keep live credential checks outside CI. The upstream provider/model validation
+   matrix remains a separate manual follow-up, outside the current bot scope.
 
 ## How to test
 

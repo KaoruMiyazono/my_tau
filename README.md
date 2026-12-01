@@ -56,6 +56,80 @@ TUI = one possible frontend
 The core does not know about Textual, Rich, local config paths, slash commands,
 or rendering. Frontends consume events.
 
+## Personal agent experiment (`bot` branch)
+
+This fork is building a Telegram personal agent for learning and working with Tau
+source code, directly on `AgentHarness`. The event-driven runtime reuses Tau's
+`read`, `write`, `edit`, and `bash` tools. These tools run with the host user's
+permissions; the working directory is **not a sandbox**.
+
+Opt-in persistence now saves completed messages as standard Tau entries in
+logically append-only JSONL. Sessions can resume without replaying tools; a
+conversation store keeps separate histories and creates new sessions without
+removing old ones. This is session history, not long-term factual memory.
+
+A supervised conversation worker adds bounded FIFO queueing, out-of-band cancel
+controls, durable deduplication, and per-request failure isolation. Session-write
+errors do not kill the worker; unsafe request-log failures visibly disable it.
+Interrupted requests are not automatically replayed after restart.
+
+The Telegram frontend now supports owner-only private chats, long polling,
+`/help`, `/status`, `/cancel`, `/new`, and a conservative persistent reply outbox.
+No existing Tau credentials, `.env`, or project extensions are loaded. Startup
+has been reported working by the user; systematic live acceptance remains pending.
+Offline HTTP mocks are not a live-service guarantee.
+
+On macOS/Linux, fill one private TOML file using the
+[public template](tau-personal.example.toml). From this checkout:
+
+```bash
+uv sync --dev --locked
+cp -n tau-personal.example.toml tau-personal.toml
+chmod 600 tau-personal.toml
+# Fill telegram.token/user_id/chat_id and model.api_key/name/base_url locally.
+uv run tau-personal --config tau-personal.toml --check-config
+uv run tau-personal --config tau-personal.toml --allow-host-tools
+```
+
+The local file is Git-ignored and must be selected explicitly. File credentials
+are not merged with environment values; `--cwd` / `--data-dir` can override its
+paths. See [single-file configuration](dev-notes/bot-config-file.md). The original
+explicit `TAU_PERSONAL_*` environment mode remains available without `--config`.
+
+Start it before sending new messages: old backlog is not an execution queue.
+Unknown delivery outcomes are not automatically resent or regenerated.
+See the [execution plan](dev-notes/bot-vibe-coding-plan.md),
+[G1 runtime notes](dev-notes/bot-g1-harness.md),
+[G2 persistence notes](dev-notes/bot-g2-sessions.md),
+[G3 worker notes](dev-notes/bot-g3-worker.md),
+[G4 setup, protocol, safety, and verification](dev-notes/bot-g4-telegram.md), and
+[G5 tool acceptance and live smoke checklist](dev-notes/bot-g5-acceptance.md).
+
+An offline end-to-end check executes all four real tools through the Telegram
+adapter and Harness, using mocked HTTP peers and disposable temporary files:
+
+```bash
+uv run pytest tests/test_personal_delivery.py
+```
+
+This validates execution, cancellation and restart/delivery deduplication, not
+real-service credentials or model behavior. Live acceptance remains pending.
+
+Implementation is grouped into `application/` (CLI/config), `runtime/`
+(Harness/requests/conversations), `persistence/` (session journal), and
+`channels/telegram/` (platform adapter and inbox/outbox). Public package exports
+and CLI commands stay stable; see the [layout and import map](dev-notes/bot-code-layout.md).
+[C1 context budgeting](dev-notes/bot-c1-context-budget.md) now reuses Tau's rough
+character/token estimates, checks every Provider call, and reports usage in `/status`.
+Optionally set `model.context_window_tokens` and `model.max_output_tokens` in TOML;
+unknown capacity stays explicitly unknown and retains the original character guard.
+No history is trimmed or summarized. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
+keeps diagnostics and manual/automatic compaction as separate future slices.
+[`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest
+response and session-known totals, distinguishing explicit zeros from missing data.
+Hit rates use only records with sufficient reported input/cache information;
+old history is not rewritten and status queries do not call the model.
+
 ## Install
 
 Tau is published on PyPI as `tau-ai` and installs a `tau` command.

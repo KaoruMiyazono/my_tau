@@ -1,0 +1,33 @@
+# 公开模板：只改等号右侧的值，保留字段名和表名。
+# 复制为 tau-personal.toml 后执行 chmod 600 tau-personal.toml。
+# 本机已创建的 tau-personal.toml 是私有配置，不要提交、截图或发送给他人。
+# 不会自动加载：启动时显式传 --config tau-personal.toml。
+
+[telegram]
+# BotFather 给出的 Bot Token，填在双引号内；不要填 Bot username。
+token = ""
+# 本人的数字 user ID 与允许的私聊 chat ID。必须是正整数，不加引号。
+# 0 只是未填写占位，程序会拒绝启动；不会自动信任第一个发送者。
+user_id = 0
+chat_id = 0
+
+[model]
+# 模型供应商 API Key，与 Telegram Token 不同。
+api_key = ""
+# 支持工具调用的具体模型 ID，按你的供应商填写。
+name = ""
+# OpenAI-compatible API 地址；用其他供应商时改成其官方地址。
+# 远端必须是 HTTPS；仅本机 localhost/127.0.0.1/::1 允许 HTTP。
+base_url = "https://api.openai.com/v1"
+# 可选：按供应商说明填写保守的总上下文预算（输入 + 回复预留），不要猜模型名。
+# 不填则显示“容量未知”，仍保留原有 200000 消息序列化字符保护。
+# context_window_tokens = 128000
+# 回复上限同时作为上下文预留；默认 4096，不同服务可能把思考 token 也算在内。
+max_output_tokens = 4096
+
+[runtime]
+# 工作目录。相对路径以本配置文件所在目录为基准；不是 OS 沙箱。
+# 默认配置放在项目根目录，因此 "." 就是当前 my_tau checkout。
+cwd = "."
+# 私有会话/去重/回复日志，不要放进代码仓库；支持 ~。
+data_dir = "~/.tau-personal"

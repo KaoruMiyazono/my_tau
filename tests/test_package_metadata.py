@@ -53,7 +53,34 @@ def test_wheel_includes_release_notes_package_data(tmp_path: Path) -> None:
     assert len(wheels) == 1, result.stdout + result.stderr
     with ZipFile(wheels[0]) as wheel:
         wheel_files = set(wheel.namelist())
+        entry_points = next(
+            path for path in wheel_files if path.endswith(".dist-info/entry_points.txt")
+        )
+        assert "tau-personal = tau_personal.cli:main" in wheel.read(entry_points).decode()
 
+    assert not any(path.rsplit("/", 1)[-1] == "tau-personal.toml" for path in wheel_files)
     assert RELEASE_NOTES_WHEEL_PATH in wheel_files
+    assert {
+        "tau_personal/__init__.py",
+        "tau_personal/__main__.py",
+        "tau_personal/cli.py",
+        "tau_personal/application/__init__.py",
+        "tau_personal/application/cli.py",
+        "tau_personal/application/config.py",
+        "tau_personal/runtime/__init__.py",
+        "tau_personal/runtime/agent.py",
+        "tau_personal/runtime/context.py",
+        "tau_personal/runtime/requests.py",
+        "tau_personal/runtime/worker.py",
+        "tau_personal/persistence/__init__.py",
+        "tau_personal/persistence/session.py",
+        "tau_personal/runtime/conversations.py",
+        "tau_personal/channels/__init__.py",
+        "tau_personal/channels/telegram/__init__.py",
+        "tau_personal/channels/telegram/client.py",
+        "tau_personal/channels/telegram/state.py",
+        "tau_personal/channels/telegram/app.py",
+        "tau_personal/py.typed",
+    } <= wheel_files
     assert wheel_files >= BUILTIN_RESOURCE_WHEEL_PATHS
     assert not any(path.startswith("tau_coding/data/skills/") for path in wheel_files)

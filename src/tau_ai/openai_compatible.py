@@ -488,6 +488,7 @@ class _ChatStreamParser:
         self._tool_call_builders: dict[int, _ToolCallBuilder] = {}
         self._finish_reason: str | None = None
         self._usage: Usage | None = None
+        self._usage_reporting = _usage_reporting()
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         if event == "[DONE]":
@@ -503,6 +504,7 @@ class _ChatStreamParser:
         chunk_usage = chunk.get("usage")
         if isinstance(chunk_usage, Mapping):
             self._usage = _parse_chunk_usage(chunk_usage)
+            self._usage_reporting = _chat_usage_reporting(chunk_usage)
 
         choice = _first_choice(chunk)
         if choice is None:
@@ -514,6 +516,7 @@ class _ChatStreamParser:
         choice_usage = choice.get("usage")
         if not isinstance(chunk_usage, Mapping) and isinstance(choice_usage, Mapping):
             self._usage = _parse_chunk_usage(choice_usage)
+            self._usage_reporting = _chat_usage_reporting(choice_usage)
 
         self._finish_reason = choice.get("finish_reason") or self._finish_reason
         delta = choice.get("delta")
@@ -564,6 +567,7 @@ class _ChatStreamParser:
                 message=AssistantMessage(
                     content=content,
                     usage=self._usage or Usage(),
+                    diagnostics=[self._usage_reporting],
                 ),
                 finish_reason=self._finish_reason,
             )
@@ -583,6 +587,7 @@ class _ResponsesStreamParser:
         self._tool_call_builders: dict[str, _ResponsesToolCallBuilder] = {}
         self._status: str | None = None
         self._usage: Usage | None = None
+        self._usage_reporting = _usage_reporting()
 
     def feed(self, event: str) -> tuple[list[ProviderEvent], bool]:
         # The Responses API has no [DONE] sentinel; it ends with a terminal
@@ -655,6 +660,20 @@ class _ResponsesStreamParser:
         elif chunk_type in ("response.completed", "response.incomplete"):
             self._status = _responses_finish_reason(chunk)
             self._usage = _usage_from_responses_event(chunk) or self._usage
+            response = chunk.get("response")
+            raw_usage = response.get("usage") if isinstance(response, Mapping) else None
+            if isinstance(raw_usage, Mapping):
+                details = raw_usage.get("input_tokens_details")
+                self._usage_reporting = _usage_reporting(
+                    input_tokens=raw_usage.get("input_tokens"),
+                    output_tokens=raw_usage.get("output_tokens"),
+                    cache_read=details.get("cached_tokens")
+                    if isinstance(details, Mapping)
+                    else None,
+                    cache_write=details.get("cache_write_tokens")
+                    if isinstance(details, Mapping)
+                    else None,
+                )
             return [], True
 
         elif chunk_type == "response.failed":
@@ -696,6 +715,7 @@ class _ResponsesStreamParser:
                 message=AssistantMessage(
                     content=content,
                     usage=self._usage or Usage(),
+                    diagnostics=[self._usage_reporting],
                 ),
                 finish_reason=finish_reason,
             )
@@ -1288,6 +1308,43 @@ def _int_or_zero(value: object) -> int:
 
 def _int_or_none(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _usage_reporting(
+    *,
+    input_tokens: object = None,
+    output_tokens: object = None,
+    cache_read: object = None,
+    cache_write: object = None,
+) -> AssistantMessageDiagnostic:
+    """Safe presence metadata: omitted zero must not masquerade as a reported zero."""
+
+    def count(value: object) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    return AssistantMessageDiagnostic(
+        type="usage_reporting",
+        details={
+            "version": 1,
+            "input_tokens": count(input_tokens),
+            "output_reported": count(output_tokens) is not None,
+            "cache_read_reported": count(cache_read) is not None,
+            "cache_write_reported": count(cache_write) is not None,
+        },
+    )
+
+
+def _chat_usage_reporting(raw: Mapping[str, Any]) -> AssistantMessageDiagnostic:
+    details = raw.get("prompt_tokens_details")
+    cached = _int_or_none(details.get("cached_tokens")) if isinstance(details, Mapping) else None
+    if cached is None:
+        cached = _int_or_none(raw.get("prompt_cache_hit_tokens"))
+    return _usage_reporting(
+        input_tokens=raw.get("prompt_tokens"),
+        output_tokens=raw.get("completion_tokens"),
+        cache_read=cached,
+        cache_write=details.get("cache_write_tokens") if isinstance(details, Mapping) else None,
+    )
 
 
 def _parse_chunk_usage(raw: Mapping[str, Any]) -> Usage:
