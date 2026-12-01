@@ -123,8 +123,11 @@ and CLI commands stay stable; see the [layout and import map](dev-notes/bot-code
 character/token estimates, checks every Provider call, and reports usage in `/status`.
 Optionally set `model.context_window_tokens` and `model.max_output_tokens` in TOML;
 unknown capacity stays explicitly unknown and retains the original character guard.
-No history is trimmed or summarized. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
-keeps manual/automatic compaction as separate future slices.
+Authoritative history is never deleted. [C2.1 projection foundations](dev-notes/bot-c21-context-projection.md)
+now support SDK-only publication of explicitly supplied summary text with restart-safe checkpoints;
+full history and cache accounting stay intact. No summary model, automatic compaction or Telegram
+`/compact` command is enabled. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
+keeps model-generated manual/automatic compaction as separate future slices.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest
 response and session-known totals, distinguishing explicit zeros from missing data.
 Hit rates use only records with sufficient reported input/cache information;

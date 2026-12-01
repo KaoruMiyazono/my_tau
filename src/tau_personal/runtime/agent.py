@@ -12,9 +12,10 @@ from pathlib import Path
 from tau_agent.harness import AgentHarness, AgentHarnessConfig, EventListener
 from tau_agent.messages import AgentMessage, UserMessage
 from tau_agent.provider import CancellationToken, ModelProvider
-from tau_agent.session import SessionStorage
+from tau_agent.session import CompactionEntry, SessionStorage
 from tau_agent.turns import AgentTurnContext
 from tau_coding.tools import ImageSupportState, create_coding_tools
+from tau_personal.persistence.projection import CompactionPlan
 from tau_personal.persistence.session import SessionJournal, SessionPersistenceError
 from tau_personal.runtime.context import (
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -96,6 +97,7 @@ class PersonalAgent:
             )
         )
         self._run_task: asyncio.Task[None] | None = None
+        self._compaction_task: asyncio.Task[CompactionEntry] | None = None
         self._journal: SessionJournal | None = None
 
     @classmethod
@@ -130,7 +132,21 @@ class PersonalAgent:
 
     @property
     def messages(self) -> tuple[AgentMessage, ...]:
-        return self._harness.messages
+        """Snapshot of the current model projection, never the raw history archive."""
+        return tuple(message.model_copy(deep=True) for message in self._harness.messages)
+
+    @property
+    def history_messages(self) -> tuple[AgentMessage, ...]:
+        """Complete committed originals, not the potentially compacted model input."""
+        return self._journal.history_messages if self._journal is not None else self.messages
+
+    @property
+    def context_entry_ids(self) -> tuple[str, ...]:
+        return self._journal.context_entry_ids if self._journal is not None else ()
+
+    @property
+    def compaction_count(self) -> int:
+        return self._journal.compaction_count if self._journal is not None else 0
 
     @property
     def max_context_chars(self) -> int:
@@ -142,7 +158,7 @@ class PersonalAgent:
 
     @property
     def context_usage(self) -> ContextUsage:
-        """Current in-memory history estimate; no load, mutation or model call."""
+        """Current model-input projection estimate; no load, mutation or model call."""
         return self._context_budget.estimate(
             system=self._harness.config.system,
             messages=self.messages,
@@ -152,7 +168,7 @@ class PersonalAgent:
     @property
     def cache_usage(self) -> SessionCacheUsage:
         """Provider-reported cache statistics, independent of context estimates."""
-        return collect_cache_usage(self.messages)
+        return collect_cache_usage(self.history_messages)
 
     @property
     def last_context_request(self) -> ContextUsage | None:
@@ -161,7 +177,67 @@ class PersonalAgent:
 
     @property
     def is_running(self) -> bool:
-        return self._run_task is not None
+        return self._run_task is not None or self._compaction_task is not None
+
+    @property
+    def is_compacting(self) -> bool:
+        return self._compaction_task is not None
+
+    def plan_compaction(self, first_kept_entry_id: str) -> CompactionPlan:
+        """Read-only SDK preparation; no model calls, repairs or automatic cut choice."""
+        if self.is_running:
+            raise RuntimeError("Agent must be idle before planning compaction")
+        if self._journal is None:
+            raise ValueError("Compaction requires a persistent session")
+        return self._journal.plan_compaction(first_kept_entry_id)
+
+    async def publish_compaction(self, plan: CompactionPlan, *, summary: str) -> CompactionEntry:
+        """Publish explicitly supplied text; this does not generate an LLM summary."""
+        if self.is_running:
+            raise RuntimeError("Agent is busy; compaction cannot race with a run")
+        journal = self._journal
+        if journal is None:
+            raise ValueError("Compaction requires a persistent session")
+        task = asyncio.create_task(
+            journal.publish_compaction(
+                plan,
+                summary,
+                tokens_before=self.context_usage.total_tokens,
+                validate_projection=self._validate_compacted_context,
+            ),
+            name="tau-personal-compaction",
+        )
+        self._compaction_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if not task.done():
+                self.cancel()
+            cleanup = asyncio.gather(task, return_exceptions=True)
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if journal.error is None:
+                self._harness.replace_messages(journal.messages)
+            self._compaction_task = None
+            if cancelled:
+                raise asyncio.CancelledError
+
+    def _validate_compacted_context(self, messages: tuple[AgentMessage, ...]) -> None:
+        self._check_context(messages)
+        usage = self._context_budget.estimate(
+            system=self._harness.config.system,
+            messages=messages,
+            tools=self._harness.config.tools,
+        )
+        if usage.state == "over_limit":
+            raise ContextLimitError("Compacted projection still exceeds the configured budget")
+        if usage.total_tokens >= self.context_usage.total_tokens:
+            raise ValueError("Compaction must reduce the estimated model input")
 
     def subscribe(self, listener: EventListener) -> Callable[[], None]:
         """Observe portable events, including notify-only cancellation repairs."""
@@ -171,8 +247,9 @@ class PersonalAgent:
         """Request interruption; the caller must still await the active run()."""
         # Set the cooperative token BEFORE cancelling the task so Harness emits
         # interrupted-tool repair events to persistence subscribers in teardown.
-        self._harness.cancel()
-        task = self._run_task
+        if self._run_task is not None:
+            self._harness.cancel()
+        task = self._run_task if self._run_task is not None else self._compaction_task
         if task is not None and not task.done() and not task.cancelling():
             task.cancel()
 

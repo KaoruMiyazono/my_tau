@@ -64,7 +64,7 @@ class ContextUsage:
     def status_text(self) -> str:
         """Only numbers and fixed labels; no message/path/key/error content."""
         prefix = (
-            f"当前历史粗估约 {self.total_tokens} tokens"
+            f"模型输入投影粗估约 {self.total_tokens} tokens"
             f"（系统 {self.system_tokens} / 消息 {self.message_tokens}"
             f" / 工具 {self.tool_tokens}）。"
         )

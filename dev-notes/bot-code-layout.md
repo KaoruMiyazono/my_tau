@@ -26,6 +26,7 @@ src/tau_personal/
   persistence/
     __init__.py
     session.py                 # SessionJournal、标准 entry、恢复与提交协调
+    projection.py              # C2.1：来源计划、完整跨度、摘要投影与检查点校验
   channels/
     __init__.py
     telegram/

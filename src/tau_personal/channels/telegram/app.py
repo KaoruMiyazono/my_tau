@@ -391,6 +391,9 @@ class TelegramApplication:
             + "估算来源：Tau 字符粗估，非计费用量；"
             + f"消息序列化字符 {chars}/{limit}{char_notice}。\n"
             + self._agent.cache_usage.status_text()
+            + f"\n完整历史 {len(self._agent.history_messages)} 条消息，"
+            + f"模型投影 {len(self._agent.messages)} 条；压缩记录 {self._agent.compaction_count}，"
+            + "原历史保留。"
         )
 
     def _agent_config(self) -> PersonalAgentConfig:

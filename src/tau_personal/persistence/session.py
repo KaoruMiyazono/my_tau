@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from os import SEEK_END
 from pathlib import Path
 
 from tau_agent.events import AgentEvent, MessageEndEvent
 from tau_agent.messages import AgentMessage, AssistantMessage, ToolResultMessage
 from tau_agent.session import (
+    CompactionEntry,
     CustomEntry,
     JsonlSessionStorage,
     MessageEntry,
@@ -18,6 +21,14 @@ from tau_agent.session import (
     SessionStorage,
 )
 from tau_agent.tool_history import repair_tool_history
+from tau_personal.persistence.projection import (
+    CompactionPlan,
+    compaction_batch,
+    history_messages,
+    plan_compaction,
+    projected_messages,
+    validate_compaction,
+)
 
 
 class SessionPersistenceError(RuntimeError):
@@ -53,6 +64,7 @@ class SessionJournal:
         self._seen: dict[int, AgentMessage] = {}
         self._turn_results: dict[str, ToolResultMessage] = {}
         self.error: SessionPersistenceError | None = None
+        self._publishing = False
 
     @classmethod
     async def load(
@@ -88,15 +100,89 @@ class SessionJournal:
 
     @property
     def messages(self) -> tuple[AgentMessage, ...]:
-        state = SessionState.from_entries(self._entries)
-        # The live Harness and callers must not mutate the durable snapshots.
-        return tuple(message.model_copy(deep=True) for message in state.messages)
+        return projected_messages(self._entries)
+
+    @property
+    def history_messages(self) -> tuple[AgentMessage, ...]:
+        """All committed original messages, including those outside model context."""
+        return history_messages(self._entries)
+
+    @property
+    def context_entry_ids(self) -> tuple[str, ...]:
+        return SessionState.from_entries(self._entries).context_entry_ids
+
+    @property
+    def compaction_count(self) -> int:
+        return sum(isinstance(entry, CompactionEntry) for entry in self._entries)
+
+    def plan_compaction(self, first_kept_entry_id: str) -> CompactionPlan:
+        if self._pending or self.error is not None or self._publishing:
+            raise SessionPersistenceError("Resolve pending session writes before planning")
+        return plan_compaction(self._entries, first_kept_entry_id)
+
+    async def publish_compaction(
+        self,
+        plan: CompactionPlan,
+        summary: str,
+        *,
+        tokens_before: int,
+        validate_projection: Callable[[tuple[AgentMessage, ...]], None],
+    ) -> CompactionEntry:
+        """Publish one atomic checkpoint, reconciling cancellation/lost ACKs once.
+
+        A failed uncommitted publication is never queued for a future run. If
+        cancellation races with a confirmed commit, adopt it before propagating
+        cancellation. Partial/unknown writes block execution, not repair/replay.
+        """
+        if self._pending or self.error is not None or self._publishing:
+            raise SessionPersistenceError("Session is unavailable for compaction")
+        batch = compaction_batch(self._entries, plan, summary, tokens_before=tokens_before)
+        validate_projection(projected_messages([*self._entries, *batch]))
+        self._publishing = True
+        try:
+            if await read_complete_history(self._storage) != self._entries:
+                raise self._reject("Session changed before compaction publication")
+            write_error: Exception | asyncio.CancelledError | None = None
+            try:
+                await self._storage.append_batch(batch)
+            except (Exception, asyncio.CancelledError) as exc:
+                write_error = exc
+            # Even repeated caller cancellation must wait for commit resolution.
+            reading = asyncio.create_task(read_complete_history(self._storage))
+            cancelled = isinstance(write_error, asyncio.CancelledError)
+            while not reading.done():
+                try:
+                    await asyncio.shield(reading)
+                except asyncio.CancelledError:
+                    cancelled = True
+            durable = reading.result()
+            expected = [*self._entries, *batch]
+            committed = durable == expected
+            if committed:
+                self._entries = [entry.model_copy(deep=True) for entry in expected]
+                self.error = None
+            elif durable != self._entries:
+                raise self._reject("Compaction commit is partial or changed outside this owner")
+            if cancelled:
+                raise asyncio.CancelledError
+            if not committed:
+                raise self._reject(
+                    "Compaction was not committed; restore before retrying"
+                ) from write_error
+            return batch[0].model_copy(deep=True)
+        except Exception as exc:
+            if isinstance(exc, SessionPersistenceError):
+                self.error = exc
+                raise
+            raise self._reject("Cannot confirm compaction publication; preserve history") from exc
+        finally:
+            self._publishing = False
 
     async def prepare(self, *, model: str) -> None:
         """Resolve old writes and crash-tail repairs before admitting new input."""
         await self.flush()
         self._validate()
-        messages = self.messages
+        messages = self.history_messages
         repair = repair_tool_history(messages)
         if repair.changed:
             if repair.messages[: len(messages)] != messages:
@@ -115,6 +201,8 @@ class SessionJournal:
     async def on_event(self, event: AgentEvent) -> None:
         if not isinstance(event, MessageEndEvent):
             return
+        if self._publishing:
+            raise SessionPersistenceError("Compaction owns the session writer")
         message = event.message
         if id(message) in self._seen:
             await self.flush()
@@ -135,6 +223,8 @@ class SessionJournal:
 
     async def flush(self) -> None:
         """Append pending entries once, detecting partial commits or other writers."""
+        if self._publishing:
+            raise SessionPersistenceError("Compaction owns the session writer")
         try:
             durable = await read_complete_history(self._storage)
             committed_count = len(self._entries)
@@ -187,8 +277,22 @@ class SessionJournal:
         for index, entry in enumerate(entries):
             if entry.id in seen or entry.parent_id != previous_id:
                 raise self._reject("Session must be a linear history with unique entry IDs")
-            if index >= 2 and not isinstance(entry, MessageEntry | ModelChangeEntry):
-                raise self._reject("Unsupported personal-agent session entry")
+            if index >= 2:
+                if isinstance(entry, CompactionEntry):
+                    try:
+                        if index + 1 >= len(entries):
+                            raise ValueError("Missing compaction checkpoint receipt")
+                        validate_compaction(entries[:index], entry, entries[index + 1])
+                        # Hidden original tool damage cannot be masked by a summary.
+                        if repair_tool_history(history_messages(entries[:index])).changed:
+                            raise ValueError("Compaction covers unsettled original tool history")
+                    except ValueError as exc:
+                        raise self._reject("Invalid personal compaction checkpoint") from exc
+                elif isinstance(entry, CustomEntry):
+                    if not isinstance(entries[index - 1], CompactionEntry):
+                        raise self._reject("Unpaired compaction checkpoint receipt")
+                elif not isinstance(entry, MessageEntry | ModelChangeEntry):
+                    raise self._reject("Unsupported personal-agent session entry")
             seen.add(entry.id)
             previous_id = entry.id
 

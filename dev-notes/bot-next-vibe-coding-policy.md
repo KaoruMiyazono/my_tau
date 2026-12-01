@@ -102,7 +102,7 @@
 
 ## 5. 下一阶段顺序与验收
 
-以下是建议路线，不是全部已实现列表。后续用户已授权完成 C1 的粗估预算与只读状态，见 [实现记录](bot-c1-context-budget.md)；后续也已完成 [D1 脱敏诊断](bot-d1-safe-diagnostics.md)。仍没有 compaction，不据此自动扩大到其他切片。
+以下是建议路线，不是全部已实现列表。后续用户已授权完成 C1 的粗估预算与只读状态，见 [实现记录](bot-c1-context-budget.md)；后续也已完成 [D1 脱敏诊断](bot-d1-safe-diagnostics.md)。后续 [C2.1 投影基础](bot-c21-context-projection.md) 已实现 SDK 显式传入摘要的检查点；还没有摘要模型、Telegram `/compact` 或自动压缩，不据此自动扩大到其他切片。
 
 ### R0：职责目录整理——本轮
 
@@ -130,10 +130,12 @@
 
 **验收**：模拟 403、429、length 与 storage_error，可定位而不泄密；不自动重试或换服务。它可与 C1 顺序协商，但不能以做诊断为名扩大日志采集范围。
 
-### C2：手动 `/compact`——预算明确后
+### C2：手动 `/compact`——C2.1 基础已完成，C2.2 命令/生成未实施
+
+已完成 [C2.1](bot-c21-context-projection.md)：完整原历史/模型输入分离、来源快照、完整用户跨度、成对检查点、取消/提交核对、恢复与完整历史缓存统计。下面的摘要生成与命令集成仍属于待确认的 C2.2。
 
 - 先复用 Tau 的 `CompactionEntry`、SessionState 投影等原语，读 CodingSession 的计划/追加实现作参考；不搬完整 CodingSession。
-- 当前 Personal Journal 只接受 MessageEntry/ModelChangeEntry，不能直接塞 CompactionEntry 就宣称恢复可用。必须一起确定读取校验、历史投影、版本兼容与失败语义。
+- C2.1 Personal Journal 已接受本应用成对的 CompactionEntry/收据，校验来源、边界和恢复；裸 entry 仍不能直接塞入。C2.2 继续沿用此契约，显式扩展摘要 usage 与实际请求材料审计，不能默默改变版本/恢复语义。
 - 只摘要已结算的完整工具批次；保留当前输入、未完成调用、近期原文、约束与未知副作用证据。
 - 记录覆盖身份、实际输入与省略范围，摘要里不得冒称读过未送入模型的资料。
 - 摘要不带业务工具；自身输入/输出也有预算、取消和费用上限，不能递归无限压缩。
@@ -173,4 +175,4 @@
 
 ## 7. 本轮之后从哪里开始
 
-先阅读 [新代码布局](bot-code-layout.md)、[C1 记录](bot-c1-context-budget.md) 与 [D1 记录](bot-d1-safe-diagnostics.md)，观察 `/status` 与失败关联信息。下一步可单独确认 C2 手动压缩的持久化、投影与恢复设计；C1/D1 已完成，不代表手动/自动压缩或长期记忆已经授权/实现。
+先阅读 [新代码布局](bot-code-layout.md)、[C1 记录](bot-c1-context-budget.md) 与 [D1 记录](bot-d1-safe-diagnostics.md)，观察 `/status` 与失败关联信息。C2.1 的 SDK 投影基础已完成，下一步可单独确认 C2.2 摘要生成/预算/usage 与 Worker `/compact` 控制路径；不代表 Telegram 手动/自动压缩或长期记忆已经授权/实现。
