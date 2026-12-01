@@ -1,5 +1,7 @@
 # C2.1：完整历史、模型投影与压缩检查点
 
+配套源码学习文档见 [`learn/bot-c21-context-projection.md`](../learn/bot-c21-context-projection.md)：用会话示例解释数据读面、计划/发布/恢复调用链、取消与提交确认，并附测试阅读路线。
+
 ## 1. 范围与基线
 
 从已推送的 D1 `1f5f6c0` 开始，先核对工作区与远端，无需新增空基线提交。用户新增的 `learn/bot-d1-safe-diagnostics.md` 原样保留，不混入功能提交。
