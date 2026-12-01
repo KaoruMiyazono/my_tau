@@ -196,7 +196,8 @@ async def test_timeout_settles_attempt_and_closes_stream(tmp_path: Path):
     agent._config = replace(agent._config, run_timeout_seconds=0.02)
     with pytest.raises(TimeoutError):
         await agent.compact()
-    assert provider.closed and not agent.is_running and agent.compaction_count == 0
+    assert provider.closed and provider.signal.is_cancelled()
+    assert not agent.is_running and agent.compaction_count == 0
     assert (
         next(iter(summary_attempts(await storage.read_all()).values())).finish.status == "timeout"
     )

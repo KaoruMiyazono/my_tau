@@ -11,6 +11,7 @@ from tau_agent.messages import AssistantMessage
 
 class FailureStage(StrEnum):
     MODEL = "model"
+    COMPACTION = "compaction"
     TOOL = "tool"
     STORAGE = "storage"
     DELIVERY = "delivery"
@@ -36,6 +37,7 @@ class FailureCategory(StrEnum):
 
 _STAGES = {
     FailureStage.MODEL: "模型调用/请求前检查",
+    FailureStage.COMPACTION: "上下文摘要/发布",
     FailureStage.TOOL: "工具执行",
     FailureStage.STORAGE: "状态读取/保存",
     FailureStage.DELIVERY: "Telegram 发送",
@@ -161,6 +163,7 @@ def recovered_diagnostic(request_id: str, status: str) -> RequestDiagnostic | No
     """Status-only recovery deliberately cannot recreate HTTP details."""
     pair = {
         "model_error": (FailureStage.MODEL, FailureCategory.UNKNOWN),
+        "compaction_rejected": (FailureStage.COMPACTION, FailureCategory.UNKNOWN),
         "storage_error": (FailureStage.STORAGE, FailureCategory.STORAGE),
         "context_limit": (FailureStage.MODEL, FailureCategory.CONTEXT_LIMIT),
         "timeout": (FailureStage.REQUEST, FailureCategory.TIMEOUT),

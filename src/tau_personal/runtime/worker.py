@@ -21,6 +21,7 @@ from tau_agent.messages import AssistantMessage
 from tau_agent.session import SessionStorage
 from tau_personal.persistence.session import SessionPersistenceError
 from tau_personal.runtime.agent import ContextLimitError, PersonalAgent
+from tau_personal.runtime.compaction import CompactionRejected, SummaryModelError
 from tau_personal.runtime.diagnostics import (
     FailureCategory,
     FailureStage,
@@ -145,6 +146,10 @@ class ConversationWorker:
     def active_identity(self) -> RequestIdentity | None:
         return self._active.request.identity if self._active is not None else None
 
+    @property
+    def active_kind(self) -> str | None:
+        return self._active.request.kind if self._active is not None else None
+
     def subscribe(self, listener: Callable[[WorkerEvent], None]) -> Callable[[], None]:
         """Observe status synchronously; network I/O belongs outside the worker."""
         if iscoroutinefunction(listener) or iscoroutinefunction(
@@ -193,8 +198,8 @@ class ConversationWorker:
                     self._agent.validate_input(request.text)
                 except ValueError:
                     return Submission("invalid")
-                if len(self._queue) >= self._max_pending:
-                    return Submission("full")
+            if request.kind in {"prompt", "compact"} and len(self._queue) >= self._max_pending:
+                return Submission("full")
             target = self._active if request.kind == "cancel" else None
             assert self._agent.session_id is not None
             try:
@@ -216,7 +221,15 @@ class ConversationWorker:
                     self._resolve(ticket, outcome)
                     self._emit(WorkerEvent("finished", identity, outcome))
                 else:
-                    self._queue.append(_Job(request, ticket))
+                    self._queue.append(
+                        _Job(
+                            request,
+                            ticket,
+                            stage=FailureStage.COMPACTION
+                            if request.kind == "compact"
+                            else FailureStage.MODEL,
+                        )
+                    )
                     self._emit(WorkerEvent("queued", identity))
                     self._wake.set()
                 return Submission("accepted", ticket)
@@ -313,12 +326,38 @@ class ConversationWorker:
         diagnostic: RequestDiagnostic | None = None
         try:
             job.execution_started = True
+            if job.request.kind == "compact":
+                result = await self._agent.compact()
+                return RequestOutcome(
+                    identity, session_id, OutcomeStatus.SUCCEEDED, result.status_text()
+                )
             await self._agent.run(job.request.text)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise
             status = OutcomeStatus.CANCELLED
+        except CompactionRejected as exc:
+            self.last_request_error = exc
+            return RequestOutcome(
+                identity,
+                session_id,
+                OutcomeStatus.COMPACTION_REJECTED,
+                reply=f"未压缩：{exc}",
+                diagnostic=RequestDiagnostic(
+                    identity.token, FailureStage.COMPACTION, FailureCategory.UNKNOWN
+                ),
+            )
+        except SummaryModelError as exc:
+            self.last_request_error = exc
+            return RequestOutcome(
+                identity,
+                session_id,
+                OutcomeStatus.MODEL_ERROR,
+                diagnostic=RequestDiagnostic(
+                    identity.token, FailureStage.COMPACTION, exc.category, exc.http_status
+                ),
+            )
         except SessionPersistenceError as exc:
             self.last_request_error = exc
             status = OutcomeStatus.STORAGE_ERROR
@@ -350,6 +389,14 @@ class ConversationWorker:
                 OutcomeStatus.FAILED,
             }:
                 diagnostic = RequestDiagnostic(identity.token, job.stage, diagnostic.category)
+            elif (
+                diagnostic is not None
+                and status == OutcomeStatus.CONTEXT_LIMIT
+                and job.request.kind == "compact"
+            ):
+                diagnostic = RequestDiagnostic(
+                    identity.token, FailureStage.COMPACTION, diagnostic.category
+                )
         return RequestOutcome(identity, session_id, status, diagnostic=diagnostic)
 
     def _observe(self, event: AgentEvent) -> None:
@@ -392,13 +439,27 @@ class ConversationWorker:
         if claim.status is None:
             raise RuntimeError("Unsettled claim has no owned ticket")
         ticket = RequestTicket(identity, claim.session_id)
+        diagnostic = recovered_diagnostic(identity.token, claim.status.value)
+        if (
+            claim.kind == "compact"
+            and diagnostic is not None
+            and claim.status
+            in {
+                OutcomeStatus.MODEL_ERROR,
+                OutcomeStatus.COMPACTION_REJECTED,
+                OutcomeStatus.CONTEXT_LIMIT,
+            }
+        ):
+            diagnostic = RequestDiagnostic(
+                identity.token, FailureStage.COMPACTION, diagnostic.category
+            )
         self._resolve(
             ticket,
             RequestOutcome(
                 identity,
                 claim.session_id,
                 claim.status,
-                diagnostic=recovered_diagnostic(identity.token, claim.status.value),
+                diagnostic=diagnostic,
             ),
         )
         return ticket

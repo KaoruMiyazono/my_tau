@@ -479,7 +479,7 @@ async def test_active_run_ephemeral_agent_and_unfinished_prefix_cannot_be_compac
 
 
 @pytest.mark.anyio
-async def test_telegram_status_distinguishes_full_history_and_projection_without_compact_command(
+async def test_telegram_status_distinguishes_full_history_and_compact_without_new_source(
     tmp_path: Path,
 ):
 
@@ -512,7 +512,7 @@ async def test_telegram_status_distinguishes_full_history_and_projection_without
         assert "PRIVATE_OLD_PROMPT" not in text and "PRIVATE_SUMMARY" not in text
         assert path.read_bytes() == before and len(provider.calls) == 2
         await app.handle_update(update(4, "/compact"))
-        await wait_text(peer, "暂不支持")
+        await wait_text(peer, "未压缩")
         assert path.read_bytes() == before and len(provider.calls) == 2
     finally:
         await app.aclose()

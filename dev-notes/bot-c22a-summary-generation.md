@@ -2,6 +2,8 @@
 
 ## 基线与范围
 
+后续 [C2.2b](bot-c22b-telegram-compact.md) 已在同轮接入 Worker/Telegram；本文保留 a 切片的独立实现记录。
+
 从已推送的 `1a4ab4c` 开始，先实现 SDK `await agent.compact()`，此提交尚不开放 Telegram 命令。用户未提交的 D1 学习笔记保留不动。不启动真实 Bot、不读取真实配置、不连接真实服务，不引入自动高水位压缩。
 
 ## 流程
@@ -10,7 +12,7 @@
 2. 冻结来源计划，将选中投影序列化成带 entry ID 的 JSON。提供完整文本、工具参数和结果，不截断长工具结果，不恢复已隐藏原文。thinking 明确省略并登记 IDs；非文本等不支持内容直接拒绝。
 3. 摘要请求使用固定低信任摘要 system、单个材料 user 消息和 **tools=[]**，不带业务 system、工具定义或新用户任务。不会通过 Harness 工具执行循环。
 4. 完整请求按 C1 粗估检查配置窗口和输出预留，并附加 32000 输入 token 粗估、128000 材料字符上限。超限不请求模型，也不偷偷缩减覆盖范围。未知模型窗口不冒称无限容量。
-5. 模型调用前确认追加 `tau.personal.summary` started 元数据；只登记来源头/哈希、覆盖 IDs、payload 哈希、thinking 省略、模型、字符/输入粗估和输出预留，没有复制私密材料。
+5. 模型调用前确认追加 `tau.personal.summary` started 元数据；只登记来源头/哈希、覆盖 IDs、payload 哈希、thinking 省略、模型、字符/输入粗估和输出预留，没有复制私密材料。payload 哈希对应固定摘要 system 与实际材料文本，不是 HTTP 报文签名；序列化 v1 不包含原 diagnostics、usage、timing 等非内容元数据。
 6. 单次请求，不在应用层重试。使用独立 attempt ID 作为 session affinity，继承借用 Provider 的模型/输出配置，不拥有或关闭 Provider。CLI 原有 `max_retries=0`、`max_tokens=max_output_tokens` 不变；直接注入 Provider 的 SDK 仍须保证实际输出上限与配置预留一致。
 7. finished 元数据先确认保存：结果类别、输出哈希、合法原 Usage 和可确认的输入/输出/缓存数。失败、取消、超时或摘要没有缩小也登记，不能漏掉未发布请求的已知费用。未报告不是零，无法收到 usage 的费用未知。
 8. 只有正常非空、无工具调用、未截断、未超输出/字符限制的终结响应，才重建同材料计划，复用 C2.1 预算/缩小校验并原子发布。正文不自动回显到聊天。

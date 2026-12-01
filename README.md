@@ -74,7 +74,7 @@ errors do not kill the worker; unsafe request-log failures visibly disable it.
 Interrupted requests are not automatically replayed after restart.
 
 The Telegram frontend now supports owner-only private chats, long polling,
-`/help`, `/status`, `/cancel`, `/new`, and a conservative persistent reply outbox.
+`/help`, `/status`, `/cancel`, `/new`, `/compact`, and a conservative persistent reply outbox.
 No existing Tau credentials, `.env`, or project extensions are loaded. Startup
 has been reported working by the user; systematic live acceptance remains pending.
 Offline HTTP mocks are not a live-service guarantee.
@@ -127,8 +127,11 @@ Authoritative history is never deleted. [C2.1 projection foundations](dev-notes/
 now support SDK-only publication of explicitly supplied summary text with restart-safe checkpoints;
 full history and cache accounting stay intact. [C2.2a summary generation](dev-notes/bot-c22a-summary-generation.md)
 adds a bounded one-shot SDK `compact()` call with tool-free material and durable attempt usage.
-Automatic compaction and the Telegram `/compact` entry are not enabled in this slice. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
-keeps model-generated manual/automatic compaction as separate future slices.
+[C2.2b Telegram `/compact`](dev-notes/bot-c22b-telegram-compact.md) queues the manual operation
+through the same Worker as ordinary prompts. `/cancel` cancels the active operation without
+clearing the queue; results show counts, never the summary text. Failed/unpublished summaries
+may still consume tokens. Automatic compaction is not enabled. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
+keeps automatic/background compaction as a separate future slice.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest
 response and session-known totals, distinguishing explicit zeros from missing data.
 Hit rates use only records with sufficient reported input/cache information;

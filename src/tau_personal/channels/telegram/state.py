@@ -254,11 +254,11 @@ class TelegramState:
             await self._write([_Claim(message_id=message_id, digest=digest, action=action)])
             return True
 
-    async def admit(self, message_id: int) -> None:
+    async def admit(self, message_id: int, *, text: str = "已接纳，正在处理或排队。") -> None:
         async with self._lock:
             await self._write(
                 [
-                    _Queued(key=f"{message_id}:ack", chunks=["已接纳，正在处理或排队。"]),
+                    _Queued(key=f"{message_id}:ack", chunks=[text]),
                     _Admitted(message_id=message_id),
                 ]
             )

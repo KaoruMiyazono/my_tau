@@ -133,6 +133,7 @@ class PersonalAgent:
         self._journal: SessionJournal | None = None
         self._summary_task: asyncio.Task[CompactionResult] | None = None
         self._summary_signal: SimpleCancellationToken | None = None
+        self._summary_timed_out = False
 
     @classmethod
     async def load(
@@ -278,10 +279,15 @@ class PersonalAgent:
         if self._journal is None:
             raise ValueError("Compaction requires a persistent session")
         self._summary_signal = SimpleCancellationToken()
+        self._summary_timed_out = False
         task = asyncio.create_task(self._compact(), name="tau-personal-summary")
         self._summary_task = task
         try:
-            return await asyncio.shield(task)
+            async with asyncio.timeout(self._config.run_timeout_seconds):
+                return await asyncio.shield(task)
+        except TimeoutError:
+            self._summary_timed_out = True
+            raise
         finally:
             if not task.done():
                 self.cancel()
@@ -401,7 +407,7 @@ class PersonalAgent:
             output_digest = digest(text)
             status = "response"
         except asyncio.CancelledError:
-            status = "cancelled"
+            status = "timeout" if self._summary_timed_out else "cancelled"
             raise
         except TimeoutError:
             status = "timeout"

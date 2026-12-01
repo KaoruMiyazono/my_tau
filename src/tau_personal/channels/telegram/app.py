@@ -65,10 +65,14 @@ class TelegramSettings:
 
 
 _HELP = (
-    "支持纯文本，以及 /help、/status、/cancel、/new。"
+    "支持纯文本，以及 /help、/status、/cancel、/new、/compact。"
+    "/compact 会排队执行，可能调用一次摘要模型并产生用量；可用 /cancel 取消当前任务。"
     "四工具以宿主用户权限执行，工作目录不是沙箱；只在明确要求时修改或执行操作。"
 )
 _FAILURES = {
+    OutcomeStatus.COMPACTION_REJECTED: (
+        "压缩未发布；该请求已处理，不会自动重试。可查看 /status 或发送新命令。"
+    ),
     OutcomeStatus.MODEL_ERROR: (
         "模型未正常生成完整回复，请检查服务配置后再发送新消息。"
         "此前工具操作可能已执行，请先检查现场；未自动重跑任务。"
@@ -81,7 +85,10 @@ _FAILURES = {
         "请用 /status 查看预算，或 /new 开始新会话；此前工具操作不会回滚。"
     ),
     OutcomeStatus.TIMEOUT: "请求超时，已等待清理；已发生的外部操作不会回滚。",
-    OutcomeStatus.CANCELLED: "任务已取消；已发生的外部操作不会回滚。",
+    OutcomeStatus.CANCELLED: (
+        "任务已取消；已发生的外部操作不会回滚。"
+        "压缩若已提交也不会撤回，请用 /status 核对。"
+    ),
     OutcomeStatus.FAILED: "本次请求失败，未自动重跑。可用 /status 检查状态。",
     OutcomeStatus.NOT_RUN: "该请求未运行，未自动恢复队列。需要时请发送新消息。",
     OutcomeStatus.INTERRUPTED: "请求状态不确定，未自动重跑；请先检查现场。",
@@ -238,7 +245,11 @@ class TelegramApplication:
             elif action == "status":
                 ready = self._worker is not None and self._worker.is_running
                 active = self._worker is not None and self._worker.active_identity is not None
-                label = ("执行中" if active else "就绪") if ready else "未启动或不可用"
+                working = (
+                    "压缩中" if self._worker is not None and self._worker.active_kind == "compact"
+                    else "执行中"
+                )
+                label = (working if active else "就绪") if ready else "未启动或不可用"
                 pending = self._worker.pending_count if self._worker is not None else 0
                 await self.state.finish(
                     mid,
@@ -276,8 +287,9 @@ class TelegramApplication:
                     identity = self._identity(mid)
                     request = AgentRequest(
                         identity,
-                        "" if action == "cancel" else body,
-                        kind="cancel" if action == "cancel" else "prompt",
+                        "" if action in {"cancel", "compact"} else body,
+                        kind=("cancel" if action == "cancel"
+                              else "compact" if action == "compact" else "prompt"),
                     )
                     submission = await worker.submit(request)
                 except Exception as exc:
@@ -301,6 +313,11 @@ class TelegramApplication:
                     return
                 if action == "prompt":
                     await self.state.admit(mid)
+                elif action == "compact":
+                    await self.state.admit(mid, text=(
+                        "已接纳手动压缩，正在处理或排队。可能产生摘要用量，即使未发布也可能计费；"
+                        "/cancel 取消当前任务，不清空队列。"
+                    ))
                 watcher = asyncio.create_task(
                     self._watch(mid, submission.ticket), name="tau-telegram-reply"
                 )
@@ -324,7 +341,9 @@ class TelegramApplication:
             return "help"
         if len(words) > 1:
             return "unsupported"
-        return {"/status": "status", "/cancel": "cancel", "/new": "new"}.get(name, "unsupported")
+        return {"/status": "status", "/cancel": "cancel", "/new": "new", "/compact": "compact"}.get(
+            name, "unsupported"
+        )
 
     def _bot_id(self) -> int:
         if self._bot is None:
@@ -425,7 +444,7 @@ class TelegramApplication:
         outcome = await ticket.wait()
         text = (
             outcome.reply
-            if outcome.status == OutcomeStatus.SUCCEEDED
+            if outcome.status in {OutcomeStatus.SUCCEEDED, OutcomeStatus.COMPACTION_REJECTED}
             else _FAILURES.get(outcome.status)
         )
         text = text or "该消息已处理，未重复执行；历史结果保留在本地。"

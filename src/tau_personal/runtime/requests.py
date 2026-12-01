@@ -50,13 +50,13 @@ class RequestIdentity:
 class AgentRequest:
     identity: RequestIdentity
     text: str
-    kind: Literal["prompt", "cancel"] = "prompt"
+    kind: Literal["prompt", "cancel", "compact"] = "prompt"
 
     def __post_init__(self) -> None:
-        if self.kind not in {"prompt", "cancel"} or not isinstance(self.text, str):
+        if self.kind not in {"prompt", "cancel", "compact"} or not isinstance(self.text, str):
             raise ValueError("Unsupported request kind or text")
-        if self.kind == "cancel" and self.text:
-            raise ValueError("Cancel requests have no prompt text")
+        if self.kind in {"cancel", "compact"} and self.text:
+            raise ValueError("Control requests have no prompt text")
 
     @property
     def digest(self) -> str:
@@ -66,6 +66,7 @@ class AgentRequest:
 class OutcomeStatus(StrEnum):
     SUCCEEDED = "succeeded"
     MODEL_ERROR = "model_error"
+    COMPACTION_REJECTED = "compaction_rejected"
     STORAGE_ERROR = "storage_error"
     CONTEXT_LIMIT = "context_limit"
     TIMEOUT = "timeout"
@@ -82,8 +83,8 @@ class RequestOutcome:
     identity: RequestIdentity
     session_id: str
     status: OutcomeStatus
-    # Only an in-process successful completion carries a reply. The dedup log
-    # never duplicates session text, reasoning, provider errors or credentials.
+    # In-process completions carry replies; compaction refusals use fixed safe text.
+    # The dedup log never duplicates text, reasoning, provider errors or credentials.
     reply: str | None = None
     # In-process metadata; existing ledger schema remains status-only.
     diagnostic: RequestDiagnostic | None = None
@@ -168,7 +169,7 @@ class RequestLedger:
 
     async def start(self, identity: RequestIdentity) -> None:
         claim = self.claims[identity.token]
-        if claim.kind != "prompt" or claim.started or claim.status is not None:
+        if claim.kind not in {"prompt", "compact"} or claim.started or claim.status is not None:
             raise RequestLedgerError("Invalid request start transition")
         await self._append({"phase": "started", "request": identity.to_data()})
         claim.started = True
@@ -239,7 +240,7 @@ class RequestLedger:
                     data["target"],
                 )
                 if (
-                    kind not in {"prompt", "cancel"}
+                    kind not in {"prompt", "cancel", "compact"}
                     or not isinstance(kind, str)
                     or not self._hash(digest)
                     or not isinstance(digest, str)
@@ -249,7 +250,7 @@ class RequestLedger:
                     raise RequestLedgerError("Invalid request session ID")
                 if target is not None and (not isinstance(target, str) or not self._hash(target)):
                     raise RequestLedgerError("Invalid cancellation target")
-                if kind == "prompt" and target is not None:
+                if kind != "cancel" and target is not None:
                     raise RequestLedgerError("Prompts cannot carry a cancellation target")
                 self.claims[identity.token] = _Claim(identity, kind, digest, session_id, target)
             elif phase == "started":
@@ -257,7 +258,7 @@ class RequestLedger:
                 if (
                     set(data) != {"phase", "request"}
                     or claim is None
-                    or claim.kind != "prompt"
+                    or claim.kind not in {"prompt", "compact"}
                     or claim.started
                     or claim.status is not None
                 ):
@@ -283,9 +284,11 @@ class RequestLedger:
             raise RequestLedgerError("Request already finished")
         controls = {OutcomeStatus.CANCEL_REQUESTED, OutcomeStatus.IDLE}
         recovery = {OutcomeStatus.INTERRUPTED, OutcomeStatus.NOT_RUN}
+        if status == OutcomeStatus.COMPACTION_REJECTED and claim.kind != "compact":
+            raise RequestLedgerError("Only compact requests may carry a compaction refusal")
         if claim.kind == "cancel" and status not in controls | recovery:
             raise RequestLedgerError("Invalid control outcome")
-        if claim.kind == "prompt" and (
+        if claim.kind in {"prompt", "compact"} and (
             status in controls or not claim.started and status not in recovery
         ):
             raise RequestLedgerError("Invalid prompt outcome")

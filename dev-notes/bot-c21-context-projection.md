@@ -4,6 +4,8 @@
 
 ## 1. 范围与基线
 
+后续已完成 [C2.2a 摘要生成](bot-c22a-summary-generation.md) 与 [C2.2b Telegram 手动命令](bot-c22b-telegram-compact.md)。本文保留 C2.1 当时的范围和兼容性说明；v1 手工检查点继续可读，生成式检查点使用后续 v2 契约。
+
 从已推送的 D1 `1f5f6c0` 开始，先核对工作区与远端，无需新增空基线提交。用户新增的 `learn/bot-d1-safe-diagnostics.md` 原样保留，不混入功能提交。
 
 本轮只做压缩基础：
