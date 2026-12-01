@@ -18,6 +18,7 @@ src/tau_personal/
     __init__.py
     agent.py                   # Harness 封装、预算、事件消费与取消
     context.py                 # C1：Tau 粗估复用、只读用量与逐请求预算门禁
+    diagnostics.py             # D1：固定分类、结构化状态码与安全请求诊断
     usage.py                   # 供应商缓存用量：上报来源校验、只读汇总与展示
     conversations.py           # PersonalSessionStore：路由与 Agent 生命周期缓存
     requests.py                # 请求身份、outcome、RequestLedger

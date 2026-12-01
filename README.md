@@ -124,11 +124,14 @@ character/token estimates, checks every Provider call, and reports usage in `/st
 Optionally set `model.context_window_tokens` and `model.max_output_tokens` in TOML;
 unknown capacity stays explicitly unknown and retains the original character guard.
 No history is trimmed or summarized. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
-keeps diagnostics and manual/automatic compaction as separate future slices.
+keeps manual/automatic compaction as separate future slices.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest
 response and session-known totals, distinguishing explicit zeros from missing data.
 Hit rates use only records with sufficient reported input/cache information;
 old history is not rewritten and status queries do not call the model.
+[D1 failure diagnostics](dev-notes/bot-d1-safe-diagnostics.md) now add stable request
+IDs, safe categories, last-confirmed stages and structured HTTP codes to failure
+replies/status. Raw error bodies are not forwarded; retry and replay policies stay unchanged.
 
 ## Install
 

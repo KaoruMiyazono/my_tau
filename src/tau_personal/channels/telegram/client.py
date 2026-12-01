@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 import httpx
 
@@ -55,11 +55,15 @@ class TelegramError(RuntimeError):
         code: int | None = None,
         retry_after: int | None = None,
         uncertain: bool = True,
+        kind: Literal["unknown", "network"] = "unknown",
+        http_status: int | None = None,
     ) -> None:
         super().__init__(f"Telegram {method} failed" + (f" (code {code})" if code else ""))
         self.code = code
         self.retry_after = retry_after
         self.uncertain = uncertain
+        self.kind = kind
+        self.http_status = http_status
 
 
 def validate_token(token: str) -> int:
@@ -146,12 +150,15 @@ class TelegramClient:
                 f"{self._url}/{method}", json=payload, timeout=timeout, follow_redirects=False
             )
         except httpx.HTTPError:
-            raise TelegramError(method) from None
+            raise TelegramError(method, kind="network") from None
         try:
             data = response.json()
         except ValueError:
             code = response.status_code if response.status_code >= 400 else None
-            raise TelegramError(method, code=code, uncertain=code is None or code >= 500) from None
+            raise TelegramError(
+                method, code=code, uncertain=code is None or code >= 500,
+                http_status=response.status_code,
+            ) from None
         if (
             not isinstance(data, dict)
             or data.get("ok") is not True
@@ -167,8 +174,9 @@ class TelegramClient:
                 if type(raw) is int and 0 < raw <= 86_400:
                     retry = raw
             raise TelegramError(
-                method, code=code, retry_after=retry, uncertain=code is None or code >= 500
+                method, code=code, retry_after=retry, uncertain=code is None or code >= 500,
+                http_status=response.status_code,
             )
         if "result" not in data:
-            raise TelegramError(method)
+            raise TelegramError(method, http_status=response.status_code)
         return cast(JSONValue, data["result"])

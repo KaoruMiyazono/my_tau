@@ -12,6 +12,7 @@ from uuid import UUID
 from tau_agent.session import CustomEntry, JsonlSessionStorage, SessionEntry, SessionStorage
 from tau_agent.types import JSONValue
 from tau_personal.persistence.session import SessionPersistenceError, read_complete_history
+from tau_personal.runtime.diagnostics import RequestDiagnostic
 
 
 def _digest(parts: list[str]) -> str:
@@ -84,6 +85,8 @@ class RequestOutcome:
     # Only an in-process successful completion carries a reply. The dedup log
     # never duplicates session text, reasoning, provider errors or credentials.
     reply: str | None = None
+    # In-process metadata; existing ledger schema remains status-only.
+    diagnostic: RequestDiagnostic | None = None
 
 #  _Claim 是 RequestLedger 内部用来表示“一条请求的登记状态”的小数据对象。它不是请求任务本身，也不是返回给调用者的 Ticket。
 @dataclass(slots=True)

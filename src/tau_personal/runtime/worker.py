@@ -10,11 +10,24 @@ from inspect import iscoroutinefunction
 from typing import Literal, cast
 from uuid import UUID
 
-from tau_agent.events import AgentEvent, MessageEndEvent
+from tau_agent.events import (
+    AgentEvent,
+    MessageEndEvent,
+    MessageStartEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+)
 from tau_agent.messages import AssistantMessage
 from tau_agent.session import SessionStorage
 from tau_personal.persistence.session import SessionPersistenceError
 from tau_personal.runtime.agent import ContextLimitError, PersonalAgent
+from tau_personal.runtime.diagnostics import (
+    FailureCategory,
+    FailureStage,
+    RequestDiagnostic,
+    model_diagnostic,
+    recovered_diagnostic,
+)
 from tau_personal.runtime.requests import (
     AgentRequest,
     OutcomeStatus,
@@ -64,6 +77,7 @@ class _Job:
     assistant: AssistantMessage | None = None
     cancel_requested: bool = False
     execution_started: bool = False
+    stage: FailureStage = FailureStage.MODEL
 
 
 class ConversationWorker:
@@ -90,6 +104,7 @@ class ConversationWorker:
         self._listeners: list[Callable[[WorkerEvent], None]] = []
         self.failure: BaseException | None = None
         self.last_request_error: Exception | None = None
+        self.last_diagnostic: RequestDiagnostic | None = None
         self.last_observer_error: Exception | None = None
         self._unsubscribe = agent.subscribe(self._observe)
 
@@ -289,7 +304,13 @@ class ConversationWorker:
     async def _execute(self, job: _Job) -> RequestOutcome:
         identity, session_id = job.request.identity, job.ticket.session_id
         if job.cancel_requested:
-            return RequestOutcome(identity, session_id, OutcomeStatus.CANCELLED)
+            return RequestOutcome(
+                identity,
+                session_id,
+                OutcomeStatus.CANCELLED,
+                diagnostic=recovered_diagnostic(identity.token, "cancelled"),
+            )
+        diagnostic: RequestDiagnostic | None = None
         try:
             job.execution_started = True
             await self._agent.run(job.request.text)
@@ -320,18 +341,43 @@ class ConversationWorker:
             ):
                 return RequestOutcome(identity, session_id, OutcomeStatus.SUCCEEDED, message.text)
             status = OutcomeStatus.MODEL_ERROR
-        return RequestOutcome(identity, session_id, status)
+            diagnostic = model_diagnostic(identity.token, message)
+        if diagnostic is None:
+            diagnostic = recovered_diagnostic(identity.token, status.value)
+            if diagnostic is not None and status in {
+                OutcomeStatus.TIMEOUT,
+                OutcomeStatus.CANCELLED,
+                OutcomeStatus.FAILED,
+            }:
+                diagnostic = RequestDiagnostic(identity.token, job.stage, diagnostic.category)
+        return RequestOutcome(identity, session_id, status, diagnostic=diagnostic)
 
     def _observe(self, event: AgentEvent) -> None:
-        if (
-            self._active is not None
-            and isinstance(event, MessageEndEvent)
+        job = self._active
+        if job is None:
+            return
+        if isinstance(event, ToolExecutionStartEvent):
+            job.stage = FailureStage.TOOL
+        elif isinstance(event, ToolExecutionEndEvent) and event.is_error:
+            self.last_diagnostic = RequestDiagnostic(
+                job.request.identity.token,
+                FailureStage.TOOL,
+                FailureCategory.TOOL,
+                terminal=False,
+            )
+        elif (
+            isinstance(event, MessageStartEvent)
             and isinstance(event.message, AssistantMessage)
+            and event.message.stop_reason not in {"aborted", "error"}
         ):
-            self._active.assistant = event.message.model_copy(deep=True)
+            job.stage = FailureStage.MODEL
+        elif isinstance(event, MessageEndEvent) and isinstance(event.message, AssistantMessage):
+            job.assistant = event.message.model_copy(deep=True)
 
     async def _finish(self, job: _Job, outcome: RequestOutcome) -> None:
         await self._ledger.finish(job.request.identity, outcome.status)
+        if outcome.diagnostic is not None:
+            self.last_diagnostic = outcome.diagnostic
         self._resolve(job.ticket, outcome)
         self._emit(WorkerEvent("finished", job.request.identity, outcome))
 
@@ -346,7 +392,15 @@ class ConversationWorker:
         if claim.status is None:
             raise RuntimeError("Unsettled claim has no owned ticket")
         ticket = RequestTicket(identity, claim.session_id)
-        self._resolve(ticket, RequestOutcome(identity, claim.session_id, claim.status))
+        self._resolve(
+            ticket,
+            RequestOutcome(
+                identity,
+                claim.session_id,
+                claim.status,
+                diagnostic=recovered_diagnostic(identity.token, claim.status.value),
+            ),
+        )
         return ticket
 
     def _resolve(self, ticket: RequestTicket, outcome: RequestOutcome) -> None:
@@ -371,7 +425,23 @@ class ConversationWorker:
                 if control or active and self._active is not None and self._active.execution_started
                 else OutcomeStatus.NOT_RUN
             )
-            self._resolve(ticket, RequestOutcome(ticket.identity, ticket.session_id, status))
+            diagnostic = (
+                RequestDiagnostic(
+                    ticket.identity.token, FailureStage.STORAGE, FailureCategory.STORAGE
+                )
+                if isinstance(error, SessionPersistenceError)
+                else recovered_diagnostic(ticket.identity.token, status.value)
+            )
+            self.last_diagnostic = diagnostic
+            self._resolve(
+                ticket,
+                RequestOutcome(
+                    ticket.identity,
+                    ticket.session_id,
+                    status,
+                    diagnostic=diagnostic,
+                ),
+            )
         self._queue.clear()
         self._wake.set()
         self._emit(WorkerEvent("failed"))

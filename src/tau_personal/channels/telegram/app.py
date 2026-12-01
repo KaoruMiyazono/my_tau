@@ -14,9 +14,18 @@ from tau_agent.session import JsonlSessionStorage
 from tau_agent.types import JSONValue
 from tau_personal.channels.telegram.client import BotIdentity, TelegramError, positive_int
 from tau_personal.channels.telegram.state import SendAttempt, TelegramState
+from tau_personal.persistence.session import SessionPersistenceError
 from tau_personal.runtime.agent import PersonalAgent, PersonalAgentConfig
 from tau_personal.runtime.context import DEFAULT_MAX_OUTPUT_TOKENS, ContextBudget
 from tau_personal.runtime.conversations import PersonalSessionStore
+from tau_personal.runtime.diagnostics import (
+    DiagnosticError,
+    FailureCategory,
+    FailureStage,
+    RequestDiagnostic,
+    http_category,
+    safe_http_status,
+)
 from tau_personal.runtime.requests import AgentRequest, OutcomeStatus, RequestIdentity
 from tau_personal.runtime.worker import ConversationWorker, RequestTicket
 
@@ -60,7 +69,10 @@ _HELP = (
     "四工具以宿主用户权限执行，工作目录不是沙箱；只在明确要求时修改或执行操作。"
 )
 _FAILURES = {
-    OutcomeStatus.MODEL_ERROR: "模型未正常生成完整回复，请检查服务配置后再发送新消息。",
+    OutcomeStatus.MODEL_ERROR: (
+        "模型未正常生成完整回复，请检查服务配置后再发送新消息。"
+        "此前工具操作可能已执行，请先检查现场；未自动重跑任务。"
+    ),
     OutcomeStatus.STORAGE_ERROR: (
         "会话保存失败，本次请求未正常完成。不要据此认定工具未执行；未自动重试。"
     ),
@@ -108,6 +120,10 @@ class TelegramApplication:
         self._fatal = asyncio.Event()
         self.failure: BaseException | None = None
         self.last_request_error: Exception | None = None
+        self.last_diagnostic: RequestDiagnostic | None = None
+        self._last_delivery_diagnostic: RequestDiagnostic | None = None
+        self._last_delivery_attempt: tuple[str, int] | None = None
+        self._delivery_error: TelegramError | None = None
         self._sender: asyncio.Task[None] | None = None
         self._poller: asyncio.Task[None] | None = None
         self._watchers: set[asyncio.Task[None]] = set()
@@ -157,6 +173,11 @@ class TelegramApplication:
             self._poller.add_done_callback(self._background_done)
             fatal = asyncio.create_task(self._fatal.wait(), name="tau-telegram-supervisor")
             await asyncio.wait({self._poller, fatal}, return_when=asyncio.FIRST_COMPLETED)
+            if (
+                self.failure is not None and self.failure is self._delivery_error
+                and self._last_delivery_diagnostic is not None
+            ):
+                raise DiagnosticError(self._last_delivery_diagnostic) from self.failure
             raise RuntimeError(
                 "Telegram frontend stopped; inspect configuration/network/state"
             ) from self.failure
@@ -224,7 +245,7 @@ class TelegramApplication:
                     f"Agent {label}；等待 {pending} 条。"
                     f"发送待处理 {self.state.pending_count} 条，"
                     f"失败或未确认 {self.state.failed_count} 条。\n"
-                    + self._context_status(),
+                    + self._context_status() + "\n" + self._diagnostic_status(),
                     "status",
                 )
             elif action == "unsupported":
@@ -234,11 +255,13 @@ class TelegramApplication:
                     await self._new_session()
                 except Exception as exc:
                     self.last_request_error = exc
+                    self.last_diagnostic = self._storage_or_unknown(mid, exc)
                     await self.state.finish(
                         mid,
                         None
                         if self.state.pending_count >= 32
-                        else "新会话操作未正常完成；请检查状态，不要假定操作未发生。",
+                        else "新会话操作未正常完成；请检查状态，不要假定操作未发生。\n"
+                        + self.last_diagnostic.status_text(),
                         "failed",
                     )
                 else:
@@ -250,9 +273,7 @@ class TelegramApplication:
             else:
                 try:
                     worker = await self._get_worker()
-                    identity = RequestIdentity(
-                        f"telegram:{self._bot_id()}", self._key, f"message:{mid}"
-                    )
+                    identity = self._identity(mid)
                     request = AgentRequest(
                         identity,
                         "" if action == "cancel" else body,
@@ -261,8 +282,10 @@ class TelegramApplication:
                     submission = await worker.submit(request)
                 except Exception as exc:
                     self.last_request_error = exc
+                    self.last_diagnostic = self._storage_or_unknown(mid, exc)
                     await self.state.finish(
-                        mid, "Agent 暂不可用，未自动重跑操作。请用 /status 检查。", "failed"
+                        mid, "Agent 暂不可用，未自动重跑操作。请用 /status 检查。\n"
+                        + self.last_diagnostic.status_text(), "failed"
                     )
                     return
                 if submission.ticket is None:
@@ -271,6 +294,9 @@ class TelegramApplication:
                         if submission.status == "full"
                         else "请求未接纳，Agent 不可用或输入无效；未自动重试。"
                     )
+                    if isinstance(worker.failure, SessionPersistenceError):
+                        self.last_diagnostic = self._storage_or_unknown(mid, worker.failure)
+                        feedback += "\n" + self.last_diagnostic.status_text()
                     await self.state.finish(mid, feedback, submission.status)
                     return
                 if action == "prompt":
@@ -304,6 +330,38 @@ class TelegramApplication:
         if self._bot is None:
             raise RuntimeError("Bot identity is unavailable")
         return self._bot.id
+
+    def _identity(self, message_id: int) -> RequestIdentity:
+        return RequestIdentity(f"telegram:{self._bot_id()}", self._key, f"message:{message_id}")
+
+    def _storage_or_unknown(self, mid: int, error: BaseException) -> RequestDiagnostic:
+        stored = isinstance(error, SessionPersistenceError)
+        return RequestDiagnostic(
+            self._identity(mid).token,
+            FailureStage.STORAGE if stored else FailureStage.REQUEST,
+            FailureCategory.STORAGE if stored else FailureCategory.UNKNOWN,
+        )
+
+    def _diagnostic_status(self) -> str:
+        lines = []
+        if self._worker is not None and self._worker.last_diagnostic is not None:
+            lines.append("最近执行诊断（本进程）：\n" + self._worker.last_diagnostic.status_text())
+        if self.last_diagnostic is not None:
+            lines.append("最近前端诊断（本进程）：\n" + self.last_diagnostic.status_text())
+        delivery = self._last_delivery_diagnostic
+        failed = self.state.latest_failed_delivery
+        if failed is not None and self._last_delivery_attempt != (failed.key, failed.index):
+            delivery = RequestDiagnostic(
+                self._identity(failed.message_id).token, FailureStage.DELIVERY,
+                FailureCategory.UNKNOWN, uncertain_delivery=failed.uncertain,
+            )
+        if delivery is not None:
+            part = ""
+            if failed is not None:
+                kind = "接收确认" if failed.key.endswith(":ack") else "最终回复"
+                part = f"（{kind}，第 {failed.index + 1} 段）"
+            lines.append(f"最近投递诊断{part}：\n" + delivery.status_text())
+        return "\n".join(lines) or "本进程暂无请求失败诊断；历史 HTTP 细节不自动恢复。"
 
     async def _get_worker(self) -> ConversationWorker:
         if self._worker is None:
@@ -368,12 +426,18 @@ class TelegramApplication:
             else _FAILURES.get(outcome.status)
         )
         text = text or "该消息已处理，未重复执行；历史结果保留在本地。"
+        if outcome.diagnostic is not None:
+            text += "\n" + outcome.diagnostic.status_text()
         if (
             outcome.status in {OutcomeStatus.CANCEL_REQUESTED, OutcomeStatus.IDLE}
             and self.state.pending_count >= 32
         ):
             text = None
-        await self.state.finish(message_id, text, outcome.status.value)
+        try:
+            await self.state.finish(message_id, text, outcome.status.value)
+        except SessionPersistenceError as exc:
+            self.last_diagnostic = self._storage_or_unknown(message_id, exc)
+            raise DiagnosticError(self.last_diagnostic) from exc
 
     async def _poll_loop(self) -> None:
         offset: int | None = None  # Never reuse an old cursor after a week-long idle/reset.
@@ -418,6 +482,19 @@ class TelegramApplication:
                         await self._sleep(float(exc.retry_after))
                         continue
                     await self.state.failed(attempt, uncertain=exc.uncertain)
+                    api_code = safe_http_status(exc.code)
+                    if api_code is not None and api_code < 400:
+                        api_code = None
+                    self._last_delivery_diagnostic = RequestDiagnostic(
+                        self._identity(int(attempt.key.split(":")[0])).token,
+                        FailureStage.DELIVERY,
+                        FailureCategory.NETWORK if exc.kind == "network"
+                        else http_category(api_code),
+                        safe_http_status(exc.http_status), uncertain_delivery=exc.uncertain,
+                        api_code=api_code,
+                    )
+                    self._last_delivery_attempt = (attempt.key, attempt.index)
+                    self._delivery_error = exc
                     attempt = None
                     if exc.code in {401, 403, 404}:
                         raise
@@ -425,6 +502,12 @@ class TelegramApplication:
                     await self.state.sent(attempt, telegram_id)
                     attempt = None
                 await self._sleep(1)
+        except SessionPersistenceError as exc:
+            if attempt is not None:
+                mid = int(attempt.key.split(":")[0])
+                self.last_diagnostic = self._storage_or_unknown(mid, exc)
+                raise DiagnosticError(self.last_diagnostic) from exc
+            raise
         except asyncio.CancelledError:
             if attempt is not None:
                 try:

@@ -107,6 +107,17 @@ class SendAttempt:
     attempts: int
 
 
+@dataclass(frozen=True, slots=True)
+class DeliveryFailure:
+    key: str
+    index: int
+    uncertain: bool
+
+    @property
+    def message_id(self) -> int:
+        return int(self.key.split(":")[0])
+
+
 class TelegramState:
     """One log binds a bot to its configured owner; no model or network calls."""
 
@@ -187,6 +198,18 @@ class TelegramState:
     @property
     def failed_count(self) -> int:
         return sum(delivery.phase == "failed" for delivery in self._deliveries.values())
+
+    @property
+    def latest_failed_delivery(self) -> DeliveryFailure | None:
+        """Safe reference from existing failure rows; no text or new log schema."""
+        for entry in reversed(self._entries):
+            if isinstance(entry, CustomEntry) and entry.data.get("type") == "failed":
+                key = entry.data.get("key")
+                if isinstance(key, str) and key in self._deliveries:
+                    return DeliveryFailure(
+                        key, self._deliveries[key].index, self._deliveries[key].uncertain
+                    )
+        return None
 
     @property
     def pending_count(self) -> int:

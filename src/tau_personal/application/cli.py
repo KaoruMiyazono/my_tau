@@ -22,6 +22,7 @@ from tau_personal.channels.telegram.app import (
 )
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
 from tau_personal.persistence.session import SessionPersistenceError
+from tau_personal.runtime.diagnostics import DiagnosticError
 
 
 class RuntimeBusyError(RuntimeError):
@@ -80,6 +81,8 @@ async def run_bot(config: RuntimeConfig, settings: TelegramSettings) -> None:
 
 def _safe_failure(error: BaseException) -> str:
     for _ in range(8):
+        if isinstance(error, DiagnosticError):
+            return error.diagnostic.status_text()
         if isinstance(error, TelegramError):
             code = error.code if type(error.code) is int else None
             return (

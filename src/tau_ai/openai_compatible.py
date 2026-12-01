@@ -317,6 +317,7 @@ class OpenAICompatibleProvider:
                                     "status_code": response.status_code,
                                     "body": body_text,
                                     "attempts": attempt + 1,
+                                    **_failure_metadata(_loads_object(body_text)),
                                 },
                                 response_provider=response_provider,
                             )
@@ -378,7 +379,7 @@ class OpenAICompatibleProvider:
                         continue
                     yield ProviderErrorEvent(
                         message=str(exc),
-                        data={"attempts": attempt + 1},
+                        data={"attempts": attempt + 1, "failure_kind": "network"},
                     )
                     return
 
@@ -683,7 +684,10 @@ class _ResponsesStreamParser:
         elif chunk_type == "error":
             self.fatal = True
             return [
-                ProviderErrorEvent(message=_responses_error_message(chunk), data={"event": chunk})
+                ProviderErrorEvent(
+                    message=_responses_error_message(chunk),
+                    data={"event": chunk, **_failure_metadata(chunk)},
+                )
             ], True
 
         return [], False
@@ -1139,7 +1143,19 @@ def _responses_failure_event(chunk: Mapping[str, Any]) -> ProviderErrorEvent:
             error_message = error.get("message")
             if isinstance(error_message, str) and error_message:
                 message = error_message
-    return ProviderErrorEvent(message=message, data={"event": dict(chunk)})
+    return ProviderErrorEvent(
+        message=message,
+        data={"event": dict(chunk), **_failure_metadata(response)},
+    )
+
+
+def _failure_metadata(value: object) -> dict[str, JSONValue]:
+    """Normalize only known structured codes, never infer from server prose."""
+    error = value.get("error") if isinstance(value, Mapping) else None
+    code = error.get("code") if isinstance(error, Mapping) else None
+    if code in ("context_length_exceeded", "context_window_exceeded"):
+        return {"failure_kind": "context_limit"}
+    return {}
 
 
 def _responses_error_message(chunk: Mapping[str, Any]) -> str:
