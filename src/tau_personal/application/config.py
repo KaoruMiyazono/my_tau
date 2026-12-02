@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from tau_personal.channels.telegram.client import validate_token
 from tau_personal.runtime.context import DEFAULT_MAX_OUTPUT_TOKENS, ContextBudget
+from tau_personal.runtime.models import catalog_model_info
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +23,8 @@ class RuntimeConfig:
     base_url: str = field(repr=False)
     context_window_tokens: int | None = None
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    catalog_provider: str | None = None
+    discover_limits: bool = True
 
 
 def load_environment(environment: Mapping[str, str]) -> RuntimeConfig:
@@ -74,7 +77,29 @@ def load_environment(environment: Mapping[str, str]) -> RuntimeConfig:
     except ValueError:
         raise ValueError("Context window and output budget require positive integers") from None
     ContextBudget(window, output)
-    return RuntimeConfig(token, api_key, model, user_id, chat_id, base_url, window, output)
+    catalog_provider = environment.get("TAU_PERSONAL_CATALOG_PROVIDER")
+    discover_raw = environment.get("TAU_PERSONAL_DISCOVER_MODEL_LIMITS", "true")
+    if discover_raw not in {"true", "false"}:
+        raise ValueError("TAU_PERSONAL_DISCOVER_MODEL_LIMITS must be true or false")
+    catalog_model_info(
+        model,
+        base_url=base_url,
+        configured_window=window,
+        catalog_provider=catalog_provider,
+        output_reserve=output,
+    )
+    return RuntimeConfig(
+        token,
+        api_key,
+        model,
+        user_id,
+        chat_id,
+        base_url,
+        window,
+        output,
+        catalog_provider,
+        discover_raw == "true",
+    )
 
 
 def load_config_file(path: Path) -> tuple[RuntimeConfig, Path, Path]:
@@ -93,7 +118,15 @@ def load_config_file(path: Path) -> tuple[RuntimeConfig, Path, Path]:
 
     schema = {
         "telegram": {"token", "user_id", "chat_id"},
-        "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
+        "model": {
+            "api_key",
+            "name",
+            "base_url",
+            "context_window_tokens",
+            "max_output_tokens",
+            "catalog_provider",
+            "discover_limits",
+        },
         "runtime": {"cwd", "data_dir"},
     }
     if set(data) - schema.keys():
@@ -133,6 +166,13 @@ def load_config_file(path: Path) -> tuple[RuntimeConfig, Path, Path]:
             if type(value) is not int or value <= 0:
                 raise ValueError(f"model.{name} must be a positive integer, without quotes")
             environment[variable] = str(value)
+    if "catalog_provider" in data.get("model", {}):
+        environment["TAU_PERSONAL_CATALOG_PROVIDER"] = text("model", "catalog_provider")
+    if "discover_limits" in data.get("model", {}):
+        enabled = data["model"]["discover_limits"]
+        if type(enabled) is not bool:
+            raise ValueError("model.discover_limits must be a TOML boolean")
+        environment["TAU_PERSONAL_DISCOVER_MODEL_LIMITS"] = "true" if enabled else "false"
     config = load_environment(environment)
 
     def location(name: str, default: str) -> Path:

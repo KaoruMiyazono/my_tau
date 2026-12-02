@@ -23,7 +23,9 @@ chat_id = 0                 # 允许的 private chat ID
 api_key = ""                # 模型供应商 API key，不是 Telegram Token
 name = ""                   # 支持工具调用的具体模型 ID
 base_url = "https://api.openai.com/v1"  # 其他供应商需修改
-# context_window_tokens = 128000       # 可选示例，按供应商窗口填写，不猜默认
+# context_window_tokens = 128000       # 可选手动预算，优先于发现/目录；填写后跳过查询
+# catalog_provider = "openai"         # 可选显式目录映射，不代表网关验证
+discover_limits = true                # 启动时一次能力发现；/status 不发起请求
 max_output_tokens = 4096               # 输出上限，同时作上下文回复预留
 
 [runtime]
@@ -51,7 +53,9 @@ uv run tau-personal --config tau-personal.toml --allow-host-tools
 - `runtime.cwd` / `runtime.data_dir` 的相对路径以**配置文件所在目录**为基准，支持 `~`；不是以启动命令时的目录为基准。
 - CLI 显式传入 `--cwd` / `--data-dir` 可以覆盖文件中的路径；CLI 相对路径按当前终端目录解析。
 - 未写 `[runtime]` 时，cwd 默认配置目录，data_dir 默认 `~/.tau-personal`；未写 model.base_url 时默认 OpenAI 地址。
-- 可选 `model.context_window_tokens` / `model.max_output_tokens` 用于 [C1 上下文粗估](bot-c1-context-budget.md)。不填窗口为未知，输出默认仍是 4096；窗口必须大于输出预留，二者为正整数。
+- 可选 `model.context_window_tokens` / `model.max_output_tokens` 用于 [C1 上下文粗估](bot-c1-context-budget.md)。手动窗口优先，否则尝试启动能力发现、精确内置目录匹配；不可靠则未知，不套用默认 128K。输出默认仍是 4096，窗口必须大于输出预留，二者为正整数。
+- `model.discover_limits`：严格 TOML bool，默认 true；Telegram 与状态校验后，在当前模型端点至多查询一次 `/models`，设 5 秒合作式总 deadline，不生成、不重试、不跟随重定向。手动窗口存在时跳过；false 可完全禁用。
+- `model.catalog_provider`：可选目录 provider ID，例如 `openai`。仅在模型 ID 精确匹配时使用；允许用户为网关显式选目录，但不证明网关容量。离线清单：`uv run tau-personal --list-models --provider openai`。详见[模型信息维护](bot-model-capabilities.md)。
 - 文件必须是 TOML，未知 section/字段和错误类型拒绝，避免拼错字段时静默使用默认值。
 - 只读取数据，不执行 Python、Shell、变量替换或 `source`；`"${KEY}"` 不是变量引用，只会是字面字符串。
 
@@ -62,7 +66,7 @@ uv run tau-personal --cwd . --check-config
 uv run tau-personal --cwd . --allow-host-tools
 ```
 
-这个兼容入口仍要求专用的五个必填环境变量，见 [G4 指南](bot-g4-telegram.md)。两种方式二选一，不混配。
+这个兼容入口仍要求专用的五个必填环境变量，见 [G4 指南](bot-g4-telegram.md)。两种方式二选一，不混配。模型信息可选 `TAU_PERSONAL_CATALOG_PROVIDER` 与 `TAU_PERSONAL_DISCOVER_MODEL_LIMITS`；后者仅接受小写 `true` / `false`，默认 `true`。文件模式不读取这些环境值。
 
 ## 参考 Akashic：借鉴了什么、没有复制什么
 

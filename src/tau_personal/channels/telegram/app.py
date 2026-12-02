@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -26,6 +26,7 @@ from tau_personal.runtime.diagnostics import (
     http_category,
     safe_http_status,
 )
+from tau_personal.runtime.models import catalog_model_info, discover_model_info
 from tau_personal.runtime.requests import AgentRequest, OutcomeStatus, RequestIdentity
 from tau_personal.runtime.worker import ConversationWorker, RequestTicket
 
@@ -53,6 +54,9 @@ class TelegramSettings:
     poll_timeout: int = 25
     context_window_tokens: int | None = None
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    model_base_url: str | None = field(default=None, repr=False)
+    catalog_provider: str | None = None
+    discover_limits: bool = False  # injected SDK providers opt in; CLI explicitly enables by config
 
     def __post_init__(self) -> None:
         if not positive_int(self.user_id) or not positive_int(self.chat_id):
@@ -62,6 +66,8 @@ class TelegramSettings:
         if not 1 <= self.poll_timeout <= 50:
             raise ValueError("Invalid long-poll timeout")
         ContextBudget(self.context_window_tokens, self.max_output_tokens)
+        if type(self.discover_limits) is not bool:
+            raise ValueError("discover_limits must be a boolean")
 
 
 _HELP = (
@@ -119,6 +125,13 @@ class TelegramApplication:
         self._agent: PersonalAgent | None = None
         self._worker: ConversationWorker | None = None
         self._key = ""
+        self._model_info = catalog_model_info(
+            settings.model,
+            base_url=settings.model_base_url,
+            configured_window=settings.context_window_tokens,
+            catalog_provider=settings.catalog_provider,
+            output_reserve=settings.max_output_tokens,
+        )
         self._started = False
         self._started_at = 0
         self._closing = False
@@ -165,6 +178,13 @@ class TelegramApplication:
             bot_id=self._bot.id,
             user_id=self.settings.user_id,
             chat_id=self.settings.chat_id,
+        )
+        self._model_info = await discover_model_info(
+            self._provider,
+            self.settings.model,
+            self._model_info,
+            enabled=self.settings.discover_limits,
+            output_reserve=self.settings.max_output_tokens,
         )
         self._sender = asyncio.create_task(self._send_loop(), name="tau-telegram-sender")
         self._sender.add_done_callback(self._background_done)
@@ -396,17 +416,18 @@ class TelegramApplication:
         return self._worker
 
     def _context_status(self) -> str:
+        info = self._model_info.status_text(self.settings.max_output_tokens) + "\n"
         if self._agent is None:
-            window = self.settings.context_window_tokens
-            return (
-                f"上下文尚未载入；配置窗口 {window if window is not None else '未知'}，"
+            window = self._model_info.context_window_tokens
+            return info + (
+                f"上下文尚未载入；有效预算窗口 {window if window is not None else '未知'}，"
                 f"回复预留 {self.settings.max_output_tokens}；/status 不加载会话或调用模型。"
                 "\n用量/缓存尚未载入。"
             )
         chars, limit = self._agent.context_chars, self._agent.max_context_chars
         char_notice = "（已超限）" if chars > limit else ""
         return (
-            self._agent.context_usage.status_text()
+            info + self._agent.context_usage.status_text()
             + "估算来源：Tau 字符粗估，非计费用量；"
             + f"消息序列化字符 {chars}/{limit}{char_notice}。\n"
             + self._agent.cache_usage.status_text()
@@ -419,7 +440,7 @@ class TelegramApplication:
         return PersonalAgentConfig(
             model=self.settings.model,
             cwd=self.settings.cwd,
-            context_window_tokens=self.settings.context_window_tokens,
+            context_window_tokens=self._model_info.context_window_tokens,
             max_output_tokens=self.settings.max_output_tokens,
         )
 

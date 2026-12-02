@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +37,24 @@ class RuntimeModelLimits:
         if self.auto_compact_token_limit is None:
             return min(default_limit, self.effective_context_window)
         return min(self.auto_compact_token_limit, self.effective_context_window)
+
+
+class ModelLimitsDiscoveryError(RuntimeError):
+    """Safe discovery failure: no endpoint, credentials or response body."""
+
+    def __init__(
+        self,
+        kind: Literal["http_error", "network_error", "timeout", "invalid_response", "unavailable"],
+        status_code: int | None = None,
+    ) -> None:
+        self.kind = kind
+        self.status_code = (
+            status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+        )
+        super().__init__(
+            "Model limits discovery unavailable"
+            + (f" (HTTP {self.status_code})" if self.status_code else "")
+        )
 
 
 @runtime_checkable

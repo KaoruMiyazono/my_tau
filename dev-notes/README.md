@@ -4,6 +4,8 @@
 
 ## 当前方向
 
+- [`bot-model-capabilities.md`](bot-model-capabilities.md)：模型信息接入与维护：手动/服务端/内置目录/未知的来源、精确网关边界、总窗口展示、离线模型清单和更新流程；不自动放宽字符保护或启动压缩。
+
 - 学习入口：[`C2：从完整历史到 /compact`](../learn/bot-c2-manual-compaction.md)，按实例、调用链、预算、usage、提交/取消、测试和自测题阅读；与交付 dev-note 分开。
 - [`bot-c22b-telegram-compact.md`](bot-c22b-telegram-compact.md)：C2.2b `/compact` 排入 Worker FIFO、`/cancel` 不清队列、状态/用量/重启与投递去重；本轮按 a→b 顺序完成。
 - [`bot-c22a-summary-generation.md`](bot-c22a-summary-generation.md)：C2.2a 独立摘要请求、完整材料审计、预算/取消、未发布用量记录与 v2 检查点；此切片还不开放 Telegram 命令。

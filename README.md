@@ -121,8 +121,15 @@ Implementation is grouped into `application/` (CLI/config), `runtime/`
 and CLI commands stay stable; see the [layout and import map](dev-notes/bot-code-layout.md).
 [C1 context budgeting](dev-notes/bot-c1-context-budget.md) now reuses Tau's rough
 character/token estimates, checks every Provider call, and reports usage in `/status`.
-Optionally set `model.context_window_tokens` and `model.max_output_tokens` in TOML;
-unknown capacity stays explicitly unknown and retains the original character guard.
+[Model information](dev-notes/bot-model-capabilities.md) resolves capacity in this order:
+explicit `model.context_window_tokens` → startup endpoint capability → exact bundled
+provider/endpoint/model match → unknown. Custom gateways are not matched by model name
+alone; `model.catalog_provider` is an explicit, unverified catalog mapping.
+`/status` shows total window, source, output reserve and input budget without a new query.
+Set `model.discover_limits = false` to disable the optional startup metadata request.
+`uv run tau-personal --list-models --provider openai` lists the shared bundled catalog
+offline, without credentials. Model metadata does not enable image/reasoning support;
+`model.max_output_tokens` and the original character guard are not automatically raised.
 Authoritative history is never deleted. [C2.1 projection foundations](dev-notes/bot-c21-context-projection.md)
 now support SDK-only publication of explicitly supplied summary text with restart-safe checkpoints;
 full history and cache accounting stay intact. [C2.2a summary generation](dev-notes/bot-c22a-summary-generation.md)

@@ -20,8 +20,15 @@ name = ""
 # 远端必须是 HTTPS；仅本机 localhost/127.0.0.1/::1 允许 HTTP。
 base_url = "https://api.openai.com/v1"
 # 可选：按供应商说明填写保守的总上下文预算（输入 + 回复预留），不要猜模型名。
-# 不填则显示“容量未知”，仍保留原有 200000 消息序列化字符保护。
+# 优先级：手动窗口 > 当前端点能力声明 > 精确端点/模型目录匹配 > 未知。
+# 自定义网关不会仅凭同名套用官方容量；始终保留 200000 投影序列化字符保护。
 # context_window_tokens = 128000
+# 启动时至多一次 GET <base_url>/models 查询容量；失败不重试，/status 不查询。
+# 显式填写 context_window_tokens 时跳过查询；false 可禁用所有启动能力发现。
+discover_limits = true
+# 可选：网关使用官方同名模型 ID 时，明确选择目录来源；这不是网关容量验证。
+# 可用 uv run tau-personal --list-models --provider openai 离线查看。
+# catalog_provider = "openai"
 # 回复上限同时作为上下文预留；默认 4096，不同服务可能把思考 token 也算在内。
 max_output_tokens = 4096
 

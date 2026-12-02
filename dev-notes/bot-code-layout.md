@@ -19,6 +19,7 @@ src/tau_personal/
     agent.py                   # Harness 封装、预算、事件消费与取消
     compaction.py              # C2.2a：摘要材料、预算上限与安全结果
     context.py                 # C1：Tau 粗估复用、只读用量与逐请求预算门禁
+    models.py                  # 模型能力：显式/发现/目录来源、预算解析与离线清单
     diagnostics.py             # D1：固定分类、结构化状态码与安全请求诊断
     usage.py                   # 供应商缓存用量：上报来源校验、只读汇总与展示
     conversations.py           # PersonalSessionStore：路由与 Agent 生命周期缓存
@@ -63,6 +64,8 @@ channels.telegram.client           tau_agent.session 原语
 - `application.config` 可以校验平台 Token；但解析配置不运行渠道或发现凭证。创建和关闭资源仍属于 application.cli。
 
 `tau_agent`、`tau_ai`、`tau_coding` 没有因为本轮改目录而被重构。后续上下文策略优先放在 personal 应用的明确 owner 中，真正出现跨应用通用需求再讨论下沉。
+
+后续[模型能力接入](bot-model-capabilities.md) 在 `tau_ai/openai_model_limits.py` 新增可选元数据适配器，复用原 OpenAI 生成适配器与模型限制协议；仅 personal 启动器选用它，不改变原 Tau CLI/TUI 的请求行为。目录选择、网关映射与优先级仍归 `runtime/models.py`，不下沉为通用 Provider 政策。
 
 ## 3. Python 导入迁移表
 

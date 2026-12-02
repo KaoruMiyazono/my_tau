@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import AsyncExitStack, contextmanager
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
 from tau_ai.env import OpenAICompatibleConfig
-from tau_ai.openai_compatible import OpenAICompatibleProvider
+from tau_ai.openai_model_limits import (
+    OpenAICompatibleModelLimitsProvider as OpenAICompatibleProvider,
+)
 from tau_personal.application.config import RuntimeConfig, load_config_file, load_environment
 from tau_personal.channels.telegram.app import (
     TelegramApplication,
@@ -23,6 +27,7 @@ from tau_personal.channels.telegram.app import (
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
 from tau_personal.persistence.session import SessionPersistenceError
 from tau_personal.runtime.diagnostics import DiagnosticError
+from tau_personal.runtime.models import ModelBudgetError, catalog_model_info, public_model_rows
 
 
 class RuntimeBusyError(RuntimeError):
@@ -69,11 +74,18 @@ async def run_bot(config: RuntimeConfig, settings: TelegramSettings) -> None:
                 )
             )
             resources.push_async_callback(provider.aclose)
+            settings = replace(
+                settings,
+                model_base_url=config.base_url,
+                catalog_provider=config.catalog_provider,
+                discover_limits=config.discover_limits,
+            )
             app = TelegramApplication(settings, client=client, provider=provider)
             resources.push_async_callback(app.aclose)
             await app.start()
             print(
-                "Telegram ready. Send a new private message; model/session checks run on demand.",
+                "Telegram ready. Send a new private message; "
+                "generation/session loading run on demand.",
                 file=sys.stderr,
             )
             await app.run()
@@ -81,6 +93,11 @@ async def run_bot(config: RuntimeConfig, settings: TelegramSettings) -> None:
 
 def _safe_failure(error: BaseException) -> str:
     for _ in range(8):
+        if isinstance(error, ModelBudgetError):
+            return (
+                "Reply reserve conflicts with resolved model capability; "
+                "lower model.max_output_tokens and check model settings."
+            )
         if isinstance(error, DiagnosticError):
             return error.diagnostic.status_text()
         if isinstance(error, TelegramError):
@@ -123,7 +140,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Validate configuration without network or file writes",
     )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List bundled model information offline; no credentials or state writes",
+    )
+    parser.add_argument("--provider", help="Filter --list-models by exact catalog provider ID")
     args = parser.parse_args(argv)
+    if args.list_models:
+        rows = public_model_rows(args.provider)
+        if not rows:
+            parser.error("No bundled models matched the provider filter")
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False))
+        return 0
+    if args.provider is not None:
+        parser.error("--provider is only supported with --list-models")
     if args.config is None and args.cwd is None:
         parser.error("--cwd is required unless --config supplies the workspace")
     if not args.check_config and not args.allow_host_tools:
@@ -153,6 +185,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.check_config:
         print("Configuration valid; no network access or state writes performed.")
+        info = catalog_model_info(
+            config.model,
+            base_url=config.base_url,
+            configured_window=config.context_window_tokens,
+            catalog_provider=config.catalog_provider,
+            output_reserve=config.max_output_tokens,
+        )
+        if info.source != "configured" and not config.discover_limits:
+            info = replace(info, discovery="disabled")
+        print(info.status_text(config.max_output_tokens))
         return 0
     print(
         "Starting personal Telegram agent. Host tools are NOT sandboxed. Press Ctrl-C to stop.",
