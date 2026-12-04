@@ -181,29 +181,39 @@ class ConversationWorker:
         await self.aclose()
 
     async def submit(self, request: AgentRequest) -> Submission:
+        """校验并接纳请求；普通任务入队后立即返回 ticket，不等待执行完成。"""
+        # 将检查、账本登记和入队串行化，避免并发提交绕过去重或队列上限。
         async with self._lock:
+            # Worker 尚未启动或已经关闭：当前不接收新请求。
             if self._closing or self._runner is None:
                 return Submission("closed")
+            # Worker 已故障或后台执行循环已结束：不能再安全接纳请求。
             if self.failure is not None or self._runner.done():
                 return Submission("unavailable")
             identity = request.identity
+            # 每个 Worker 只服务一个 conversation，拒绝路由到其他会话的请求。
             if identity.conversation_key != self._ledger.conversation_key:
                 return Submission("invalid")
+            # 同一 identity 已登记时，同内容返回原 ticket，不同内容视为 ID 冲突。
             existing = self._ledger.claims.get(identity.token)
             if existing is not None:
                 if existing.digest != request.digest or existing.kind != request.kind:
                     return Submission("conflict")
                 return Submission("duplicate", self._ticket(identity))
+            # prompt 正文要先过 Agent 输入限制；cancel/compact 不走这项正文校验。
             if request.kind == "prompt":
                 try:
                     self._agent.validate_input(request.text)
                 except ValueError:
                     return Submission("invalid")
+            # 普通 prompt 和 compact 占 FIFO 等待容量；cancel 是控制操作，不排进队列。
             if request.kind in {"prompt", "compact"} and len(self._queue) >= self._max_pending:
                 return Submission("full")
+            # cancel 若提交时有活动任务，就把该任务作为取消目标；否则结果是 IDLE。
             target = self._active if request.kind == "cancel" else None
             assert self._agent.session_id is not None
             try:
+                # 先把接纳记录写入持久账本；确认后才创建 ticket 并入队/执行控制操作。
                 claim = await self._ledger.accept(
                     request,
                     self._agent.session_id,
@@ -212,6 +222,7 @@ class ConversationWorker:
                 ticket = RequestTicket(identity, claim.session_id)
                 self._pending[identity.token] = ticket
                 if request.kind == "cancel":
+                    # cancel 立即处理并完成自己的 ticket，不作为普通工作排队。
                     status = OutcomeStatus.IDLE
                     if target is not None:
                         target.cancel_requested = True
@@ -222,6 +233,7 @@ class ConversationWorker:
                     self._resolve(ticket, outcome)
                     self._emit(WorkerEvent("finished", identity, outcome))
                 else:
+                    # prompt/compact 进入后台 FIFO；compact 初始阶段标记为 COMPACTION。
                     self._queue.append(
                         _Job(
                             request,
@@ -240,6 +252,7 @@ class ConversationWorker:
                 self._fail(exc)
                 raise
             except Exception as exc:
+                # 接纳期间发生基础设施/持久化错误时关闭后续接纳，避免账本与内存队列分叉。
                 self._fail(exc)
                 return Submission("unavailable")
 

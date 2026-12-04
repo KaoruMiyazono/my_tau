@@ -242,6 +242,7 @@ class TelegramApplication:
                 return
             mid = cast(int, message_id)
             text = message.get("text")
+            # 看看当前是/指令还是正常的prompt
             action = self._action(text if isinstance(text, str) else None)
             if action is None:
                 return
@@ -302,6 +303,7 @@ class TelegramApplication:
                         "new",
                     )
             else:
+                #  prompt、cancel、compact
                 try:
                     worker = await self._get_worker()
                     identity = self._identity(mid)

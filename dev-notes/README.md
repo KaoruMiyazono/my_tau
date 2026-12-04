@@ -4,6 +4,8 @@
 
 ## 当前方向
 
+- **集成深度复盘**：[`bot-integration-depth.md`](bot-integration-depth.md)，扩展 / AgentHarness / CodingSession 三条路的能力对照与取舍；含 print 模式无头嵌入样板与切换 CodingSession 的保留/删除/坑清单。只读分析，未改代码。
+
 - **已完成**：[`bot-exception-aware-compaction.md`](bot-exception-aware-compaction.md)，异常历史压缩 A/B/C：版本兼容、确定性证据、生成/恢复与准确拒绝反馈；含分段验证和已知限制。
 
 - **设计基线**：[`bot-failed-span-compaction-plan.md`](bot-failed-span-compaction-plan.md)，参考 Tau/Pi 的异常历史压缩设计；实现状态以实施记录为准，不将提案直接视为已交付。
