@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Callable
 from os import SEEK_END
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from tau_agent.events import AgentEvent, MessageEndEvent
 from tau_agent.messages import AgentMessage, AssistantMessage, ToolResultMessage, Usage
@@ -34,7 +34,7 @@ from tau_personal.persistence.projection import (
 from tau_personal.persistence.summary import (
     SUMMARY_NAMESPACE,
     SummaryFinish,
-    SummaryStart,
+    SummaryStartRecord,
     summary_attempts,
 )
 
@@ -141,15 +141,17 @@ class SessionJournal:
     def summary_count(self) -> int:
         return len(summary_attempts(self._entries))
 
-    async def start_summary(self, start: SummaryStart) -> str:
+    async def start_summary(self, start: SummaryStartRecord) -> str:
         if self._pending or self.error is not None or self._publishing:
             raise SessionPersistenceError("Summary accounting is unavailable")
         if start.source_head_id != self._entries[-1].id:
             raise ValueError("Summary checkpoint is stale")
         entry = CustomEntry(
+            parent_id=self._entries[-1].id,
             namespace=SUMMARY_NAMESPACE,
             data=cast(dict[str, JSONValue], start.model_dump(mode="json")),
         )
+        summary_attempts([*self._entries, entry], validate_sources=True)
         self._queue(entry)
         await self.flush()
         return entry.id
@@ -166,10 +168,15 @@ class SessionJournal:
         )
         await self.flush()
 
-    def plan_compaction(self, first_kept_entry_id: str) -> CompactionPlan:
+    def plan_compaction(
+        self,
+        first_kept_entry_id: str,
+        *,
+        policy_version: Literal[1, 2] = 1,
+    ) -> CompactionPlan:
         if self._pending or self.error is not None or self._publishing:
             raise SessionPersistenceError("Resolve pending session writes before planning")
-        return plan_compaction(self._entries, first_kept_entry_id)
+        return plan_compaction(self._entries, first_kept_entry_id, policy_version=policy_version)
 
     async def publish_compaction(
         self,

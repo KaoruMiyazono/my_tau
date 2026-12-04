@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 from pydantic import TypeAdapter
 
@@ -12,6 +13,7 @@ from tau_agent.messages import AgentMessage, AssistantMessage, Usage, UserMessag
 from tau_agent.session import CompactionEntry, CustomEntry, MessageEntry, SessionEntry, SessionState
 from tau_agent.tool_history import repair_tool_history
 from tau_agent.types import JSONValue
+from tau_personal.persistence.evidence import digest_text, exception_evidence, render_evidence
 
 RECEIPT_NAMESPACE = "tau.personal.compaction"
 MAX_SUMMARY_CHARS = 32_000
@@ -20,6 +22,14 @@ SUMMARY_NOTICE = (
     "摘要不证明工具未执行；不确定的外部副作用需检查现场，不能自动重放。\n\n"
 )
 _MESSAGE: TypeAdapter[AgentMessage] = TypeAdapter(AgentMessage)
+
+
+class CompactionBoundaryError(ValueError):
+    """Safe, structured refusal before starting a summary attempt."""
+
+    def __init__(self, reason: Literal["no_old_prefix", "summary_only", "unsettled_tool_batch"]):
+        self.reason = reason
+        super().__init__(reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +42,8 @@ class CompactionPlan:
     first_kept_entry_id: str
     source_entry_ids: tuple[str, ...]
     _source_json: tuple[str, ...] = field(repr=False)
+    policy_version: Literal[1, 2] = 1
+    evidence_json: str = field(default="[]", repr=False)
 
     @property
     def messages_to_summarize(self) -> tuple[AgentMessage, ...]:
@@ -65,7 +77,14 @@ def source_digest(entries: Sequence[SessionEntry]) -> str:
     ).hexdigest()
 
 
-def plan_compaction(entries: Sequence[SessionEntry], first_kept_entry_id: str) -> CompactionPlan:
+def plan_compaction(
+    entries: Sequence[SessionEntry],
+    first_kept_entry_id: str,
+    *,
+    policy_version: Literal[1, 2] = 1,
+) -> CompactionPlan:
+    if type(policy_version) is not int or policy_version not in {1, 2}:
+        raise ValueError("Unsupported compaction policy")
     state = SessionState.from_entries(list(entries))
     ids = state.context_entry_ids
     if first_kept_entry_id not in ids:
@@ -74,25 +93,34 @@ def plan_compaction(entries: Sequence[SessionEntry], first_kept_entry_id: str) -
     raw = {entry.id: entry for entry in entries if isinstance(entry, MessageEntry)}
     boundary = raw.get(first_kept_entry_id)
     if cut == 0 or boundary is None or not isinstance(boundary.message, UserMessage):
-        raise ValueError("Compaction must retain a raw user-turn boundary and cover older context")
+        raise CompactionBoundaryError("no_old_prefix")
     if not any(entry_id in raw for entry_id in ids[:cut]):
-        raise ValueError("Compaction must cover new original messages, not only a prior summary")
+        raise CompactionBoundaryError("summary_only")
+    if policy_version == 1 and any(
+        isinstance(e, CustomEntry)
+        and e.namespace == RECEIPT_NAMESPACE
+        and e.data.get("version") == 3
+        and e.parent_id in ids[:cut]
+        for e in entries
+    ):
+        raise ValueError("Legacy publication cannot discard versioned exception evidence")
     messages = projected_messages(entries)
     if repair_tool_history(messages).changed:
-        raise ValueError("Compaction requires settled, correctly paired tool batches")
+        raise CompactionBoundaryError("unsettled_tool_batch")
     if repair_tool_history(messages[:cut]).changed or repair_tool_history(messages[cut:]).changed:
-        raise ValueError("Compaction cannot split a tool batch")
-    # Only completed older user spans may be covered. An interrupted/error span
-    # stays verbatim in the retained suffix; a previous summary is an atomic input.
+        raise CompactionBoundaryError("unsettled_tool_batch")
+    # Legacy policy requires successful old spans; v2 records their exceptions.
+    # A previous summary is always an atomic projected input.
     span: list[AgentMessage] = []
     for entry_id, message in zip(ids[:cut], messages[:cut], strict=True):
         if entry_id not in raw:
             continue
         if isinstance(message, UserMessage) and span:
-            _completed_span(span)
+            if policy_version == 1:
+                _completed_span(span)
             span = []
         span.append(message)
-    if span:
+    if span and policy_version == 1:
         _completed_span(span)
     return CompactionPlan(
         entries[0].id,
@@ -101,6 +129,8 @@ def plan_compaction(entries: Sequence[SessionEntry], first_kept_entry_id: str) -
         first_kept_entry_id,
         tuple(ids[:cut]),
         tuple(message.model_dump_json() for message in messages[:cut]),
+        policy_version,
+        exception_evidence(entries, first_kept_entry_id) if policy_version == 2 else "[]",
     )
 
 
@@ -120,6 +150,12 @@ def _completed_span(messages: Sequence[AgentMessage]) -> None:
         raise ValueError("Unfinished or interrupted user spans must remain verbatim")
 
 
+def summary_prefix(plan: CompactionPlan) -> str:
+    return SUMMARY_NOTICE + (
+        render_evidence(plan.evidence_json) if plan.policy_version == 2 else ""
+    )
+
+
 def compaction_batch(
     entries: Sequence[SessionEntry],
     plan: CompactionPlan,
@@ -129,15 +165,22 @@ def compaction_batch(
     attempt_id: str | None = None,
     usage: Usage | None = None,
 ) -> tuple[CompactionEntry, CustomEntry]:
-    if plan != plan_compaction(entries, plan.first_kept_entry_id):
+    if plan != plan_compaction(
+        entries, plan.first_kept_entry_id, policy_version=plan.policy_version
+    ):
         raise ValueError("Compaction plan is stale or belongs to another session")
     if not isinstance(summary, str) or not summary.strip() or len(summary) > MAX_SUMMARY_CHARS:
         raise ValueError("Compaction summary must be nonempty bounded text")
     if type(tokens_before) is not int or tokens_before < 0:
         raise ValueError("Invalid pre-compaction estimate")
+    prefix = summary_prefix(plan)
+    if len(prefix) - len(SUMMARY_NOTICE) + len(summary.strip()) > MAX_SUMMARY_CHARS:
+        raise ValueError("Evidence and model text exceed the summary budget")
+    if plan.policy_version == 2 and attempt_id is None:
+        raise ValueError("New policy requires a recorded generated attempt")
     entry = CompactionEntry(
         parent_id=plan.head_id,
-        summary=SUMMARY_NOTICE + summary.strip(),
+        summary=prefix + summary.strip(),
         first_kept_entry_id=plan.first_kept_entry_id,
         tokens_before=tokens_before,
         usage=usage,
@@ -156,6 +199,16 @@ def compaction_batch(
     if attempt_id is not None:
         receipt.data["version"] = 2
         receipt.data["attempt_id"] = attempt_id
+        if plan.policy_version == 2:
+            receipt.data.update(
+                version=3,
+                policy_version=2,
+                serialization_version=2,
+                evidence_version=1,
+                renderer_version=1,
+                evidence_digest=digest_text(plan.evidence_json),
+                artifact_digest=digest_text(entry.summary),
+            )
         validate_compaction(entries, entry, receipt)
     return entry, receipt
 
@@ -178,9 +231,34 @@ def validate_compaction(
         )
     ):
         raise ValueError("Unsupported personal compaction record")
-    plan = plan_compaction(prefix, entry.first_kept_entry_id)
-    if isinstance(receipt, CustomEntry) and receipt.data.get("version") == 2:
-        from tau_personal.persistence.summary import summary_attempts
+    if not isinstance(receipt, CustomEntry):
+        raise ValueError("Missing compaction receipt")
+    version = receipt.data.get("version")
+    if type(version) is not int or version not in {1, 2, 3}:
+        raise ValueError("Unsupported compaction receipt version")
+    if version == 3 and any(
+        type(receipt.data.get(key)) is not int
+        for key in (
+            "policy_version",
+            "serialization_version",
+            "evidence_version",
+            "renderer_version",
+        )
+    ):
+        raise ValueError("Receipt versions must be integers")
+    plan = plan_compaction(
+        prefix,
+        entry.first_kept_entry_id,
+        policy_version=2 if version == 3 else 1,
+    )
+    generated_prefix = summary_prefix(plan)
+    if (
+        not entry.summary.startswith(generated_prefix)
+        or not entry.summary[len(generated_prefix) :].strip()
+    ):
+        raise ValueError("Compaction evidence prefix mismatch")
+    if version in {2, 3}:
+        from tau_personal.persistence.summary import SummaryStartV2, summary_attempts
 
         attempt_id = receipt.data.get("attempt_id")
         attempts = summary_attempts(prefix, validate_sources=True)
@@ -192,15 +270,22 @@ def validate_compaction(
             or attempt.start.first_kept_entry_id != plan.first_kept_entry_id
             or attempt.start.source_entry_ids != list(plan.source_entry_ids)
             or entry.usage != attempt.finish.usage
-            or hashlib.sha256(entry.summary[len(SUMMARY_NOTICE) :].encode()).hexdigest()
-            != attempt.finish.output_digest
+            or digest_text(entry.summary[len(generated_prefix) :]) != attempt.finish.output_digest
+            or (version == 2 and attempt.start.version != 1)
+            or (
+                version == 3
+                and (
+                    not isinstance(attempt.start, SummaryStartV2)
+                    or attempt.start.evidence_digest != digest_text(plan.evidence_json)
+                )
+            )
             or len(prefix) < 2
             or prefix[-2].id != attempt.entry.id
             or not isinstance(prefix[-1], CustomEntry)
             or prefix[-1].data.get("attempt_id") != attempt_id
         ):
             raise ValueError("Generated compaction does not match its recorded attempt")
-        expected_version = 2
+        expected_version = 3 if version == 3 else 2
     else:
         if entry.usage is not None:
             raise ValueError("Manual checkpoint cannot claim summary model usage")
@@ -212,8 +297,17 @@ def validate_compaction(
         "source_digest": plan.source_digest,
         "source_entry_ids": list(plan.source_entry_ids),
     }
-    if expected_version == 2:
+    if expected_version in {2, 3}:
         expected_data["attempt_id"] = attempt_id
+    if expected_version == 3:
+        expected_data.update(
+            policy_version=2,
+            serialization_version=2,
+            evidence_version=1,
+            renderer_version=1,
+            evidence_digest=digest_text(plan.evidence_json),
+            artifact_digest=digest_text(entry.summary),
+        )
     if (
         not isinstance(receipt, CustomEntry)
         or receipt.namespace != RECEIPT_NAMESPACE

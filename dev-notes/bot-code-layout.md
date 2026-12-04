@@ -28,7 +28,9 @@ src/tau_personal/
   persistence/
     __init__.py
     session.py                 # SessionJournal、标准 entry、恢复与提交协调
-    projection.py              # C2.1：来源计划、完整跨度、摘要投影与检查点校验
+    projection.py              # 来源计划、版本化跨度政策、摘要投影与检查点校验
+    evidence.py                # 异常元数据提取、固定渲染与证据摘要
+    material.py                # 不可变的 v1/v2 摘要材料/系统提示协议，生成与恢复共享
     summary.py                 # C2.2a：摘要尝试、来源审计与 usage 元数据
   channels/
     __init__.py
