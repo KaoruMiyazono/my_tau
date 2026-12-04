@@ -34,7 +34,7 @@ uv run mypy --strict --exclude '/tests/' src/tau_personal
 TZ=UTC uv run pytest
 ```
 
-不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1–S4 已接通，系统性离线验收见后续 S5，不代表真实账号已验证。
+不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1–S5 已在本地完成离线验收，不代表真实账号已验证。
 
 ## 显式配置与启动（由用户操作）
 
@@ -52,6 +52,24 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 `/help`、`/status` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
+
+## 验收与明确取舍
+
+- 新测试 **60 passed**；native 相关联合回归 **401 passed**（`-W error`）。
+- `TZ=UTC PYTHONPATH=src uv run pytest tests src/tau_personal/tests`：**2307 passed / 2 skipped**（Windows/PowerShell 条件）。
+- native mypy **125 source files**，personal strict mypy **8 source files**；新增目录 Ruff/format/diff 检查通过。
+- 真实 SSE 适配器 + CodingSession + 四工具 + Telegram/outbox 已在临时目录/MockTransport 贯通；没有实机服务、真实凭证、付费请求或旧数据迁移。
+
+| 能力 | 本分支 owner / 限制 |
+| --- | --- |
+| 会话、文件工具、工具历史恢复 | 原生 CodingSession / SessionManager / SessionStorage |
+| 上下文估算、窗口、原生统计 | 原生 API；不再保留旧 200000 字符护栏、自写估算/能力目录或覆盖率账本 |
+| 手动与 overflow 压缩 | 原生算法/CompactionEntry；没有旧 personal v3 证据协议，也不补写未发布摘要用量账本 |
+| 扩展、Skills、项目资源 | 原生机制，显式 opt-in；交互 UI/任意扩展斜杠命令未接入 |
+| Telegram 去重、队列、投递 | 本目录 worker + SQLite；仅平台责任，不是另一套 Agent session |
+| 模型输出参数 | CLI 交给原生 Provider adapter，默认 16384；SDK 借用 Provider 的参数仍由调用方负责 |
+
+逐步记录：[S1](dev-notes/001-scope-and-baseline.md) · [S2](dev-notes/002-native-session-host.md) · [S3](dev-notes/003-telegram-delivery-boundary.md) · [S4](dev-notes/004-frontend-worker-cli.md) · [S5](dev-notes/005-offline-acceptance.md)。
 
 ## 安全与兼容原则
 

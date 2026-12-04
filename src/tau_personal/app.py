@@ -52,6 +52,8 @@ class Application:
         return await CodingSessionHost.open(self.settings, self.provider)
 
     async def start(self) -> None:
+        if self.store is not None or self._close_task is not None:
+            raise RuntimeError("Frontend may only be started once")
         bot_id, self.username = await self.peer.identity()
         await self.peer.ensure_polling()
         root = self.settings.data_dir
@@ -134,6 +136,11 @@ class Application:
         assert self.store is not None and self.worker is not None
         pending, failed = self.store.counts()
         text = self.worker.status_text() + f"\n发送待处理 {pending}；失败或未确认 {failed}。"
+        if self.worker.host is None:
+            text += (
+                f"\n配置窗口 {self.settings.context_window_tokens} tokens；"
+                f"输出设置 {self.settings.max_output_tokens}；尚未加载原生用量。"
+            )
         if self.last_delivery is not None:
             text += (
                 f"\n最近发送 HTTP {self.last_delivery.status or '未报告'}；"

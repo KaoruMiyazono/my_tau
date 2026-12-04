@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -26,6 +27,14 @@ class Worker:
         capacity: int = 8,
         timeout: float = 180,
     ) -> None:
+        if (
+            type(capacity) is not int
+            or capacity < 1
+            or type(timeout) not in {int, float}
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("Worker requires a positive finite timeout and bounded capacity")
         self.store, self.factory = store, factory
         self.queue: asyncio.Queue[Job] = asyncio.Queue(maxsize=capacity)
         self.timeout = timeout
@@ -37,6 +46,8 @@ class Worker:
         self.failed = False
 
     def start(self) -> None:
+        if self.runner is not None or self.closing:
+            raise RuntimeError("Worker may only be started once")
         self.runner = asyncio.create_task(self._run(), name="personal-coding-owner")
 
     def submit(self, mid: int, kind: Operation, text: str) -> None:

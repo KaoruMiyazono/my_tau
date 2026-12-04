@@ -3,11 +3,11 @@ import json
 
 import httpx
 import pytest
-from test_host import done, settings
 
 from tau_ai import FakeProvider
 from tau_personal.app import Application
 from tau_personal.telegram import TelegramClient
+from tau_personal.tests.test_host import done, settings
 
 
 class Peer:
@@ -75,6 +75,7 @@ async def test_authorization_precedes_native_session_loading(tmp_path, changes):
     try:
         await app.handle(update(1, "synthetic", **changes))
         assert app.worker.host is None and not provider.calls
+        assert "1000000" in app.status_text() and "16384" in app.status_text()
         assert not list(app.settings.data_dir.glob("tau/sessions/**/*.jsonl"))
     finally:
         await app.aclose()

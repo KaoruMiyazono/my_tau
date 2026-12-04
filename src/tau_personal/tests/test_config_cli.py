@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from tau_personal.__main__ import main, process_lock
@@ -63,6 +65,7 @@ def test_invalid_config_has_no_secret_error_body(tmp_path, old, new):
     assert not (tmp_path / "state").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Frontend process lock requires POSIX")
 def test_posix_lock_is_exclusive_and_released(tmp_path):
     with process_lock(tmp_path), pytest.raises(RuntimeError, match="owns"), process_lock(tmp_path):
         pass

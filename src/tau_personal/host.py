@@ -188,9 +188,14 @@ class CodingSessionHost:
     def status_text(self) -> str:
         session = self.session
         usage, stats = session.context_usage, session.session_stats
+        source = (
+            "显式配置"
+            if session.context_window_source == "configured catalog"
+            else "原生 Provider 声明"
+        )
         return (
             f"后端：Tau CodingSession；窗口 {session.context_window_tokens} tokens"
-            f"（显式配置）；输出设置 {self.settings.max_output_tokens}。\n"
+            f"（{source}）；输出设置 {self.settings.max_output_tokens}。\n"
             f"原生上下文估算 {usage.total_tokens} tokens；投影 {len(session.messages)} 条；"
             f"原生条目 {len(session.state.entries)}。\n"
             f"原生统计：输入 {stats.input_tokens} / 输出 {stats.output_tokens}；"
