@@ -4,6 +4,8 @@
 
 ## 当前方向
 
+- [`bot-compact-no-boundary-regression.md`](bot-compact-no-boundary-regression.md)：离线复现 `/compact` 无安全切点；覆盖早期失败轮阻塞、正常压缩、工具错误后恢复与当前通用诊断，不改运行时策略、不读取真实会话。
+
 - [`bot-model-capabilities.md`](bot-model-capabilities.md)：模型信息接入与维护：手动/服务端/内置目录/未知的来源、精确网关边界、总窗口展示、离线模型清单和更新流程；不自动放宽字符保护或启动压缩。
 
 - 学习入口：[`C2：从完整历史到 /compact`](../learn/bot-c2-manual-compaction.md)，按实例、调用链、预算、usage、提交/取消、测试和自测题阅读；与交付 dev-note 分开。
