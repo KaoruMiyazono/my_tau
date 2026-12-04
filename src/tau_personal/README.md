@@ -34,7 +34,24 @@ uv run mypy --strict --exclude '/tests/' src/tau_personal
 TZ=UTC uv run pytest
 ```
 
-不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1 尚无可启动 Bot，后续状态以各步 devnote 为准。
+不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1–S4 已接通，系统性离线验收见后续 S5，不代表真实账号已验证。
+
+## 显式配置与启动（由用户操作）
+
+```bash
+# 将此私有文件加入本地 .git/info/exclude；本工作区已设置，其他 clone 需自行设置。
+cp -n src/tau_personal/config.example.toml tau-personal-coding.toml
+chmod 600 tau-personal-coding.toml
+# 在本机填写新文件，不覆盖旧 tau-personal.toml，不复用旧 data_dir。
+PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --check-config
+PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --allow-host-tools
+```
+
+检查配置完全离线，不验证密钥或实际模型能力，也不加载资源/建立状态目录。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
+
+`/help`、`/status` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+
+默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
 ## 安全与兼容原则
 

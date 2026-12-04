@@ -1,0 +1,30 @@
+# 新方案专用：复制到仓库根 tau-personal-coding.toml，并 chmod 600。
+# root 私有文件依靠本地 Git exclude 忽略；其他 clone 请自行配置本地 exclude。
+# 不要覆盖旧 tau-personal.toml，不要复用旧状态目录。
+[telegram]
+token = ""
+user_id = 0
+chat_id = 0
+
+[model]
+api_key = ""
+name = ""
+base_url = "https://api.openai.com/v1"
+# 必须显式给出当前平台已确认的容量。下面数值是用户确认的 GLM 平台示例，非所有模型默认值。
+context_window_tokens = 1000000
+max_output_tokens = 16384
+
+[runtime]
+# 相对路径基于“私有配置文件”所在目录，而非此示例所在目录。
+cwd = "."
+data_dir = "~/.tau-personal-coding"
+
+[resources]
+# CodingSession 的资源/扩展机制，不是沙箱。受信扩展可以执行宿主代码。
+trust_project = false
+skills_enabled = false
+extensions_enabled = false
+extension_paths = []
+project_extensions_enabled = false
+auto_compact_enabled = false
+# 即使阈值自动压缩关闭，原生 context-overflow recovery 也可能摘要/继续请求。
