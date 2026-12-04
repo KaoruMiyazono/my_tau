@@ -4,6 +4,8 @@
 
 ## 当前方向
 
+- **待实现设计**：[`bot-failed-span-compaction-plan.md`](bot-failed-span-compaction-plan.md)，参考 Tau/Pi 放宽异常旧跨度的压缩限制；定义稳定快照、异常证据、版本兼容、诊断与验收，不代表已修改运行时。
+
 - [`bot-compact-no-boundary-regression.md`](bot-compact-no-boundary-regression.md)：离线复现 `/compact` 无安全切点；覆盖早期失败轮阻塞、正常压缩、工具错误后恢复与当前通用诊断，不改运行时策略、不读取真实会话。
 
 - [`bot-model-capabilities.md`](bot-model-capabilities.md)：模型信息接入与维护：手动/服务端/内置目录/未知的来源、精确网关边界、总窗口展示、离线模型清单和更新流程；不自动放宽字符保护或启动压缩。
