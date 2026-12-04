@@ -135,8 +135,11 @@ now support SDK-only publication of explicitly supplied summary text with restar
 full history and cache accounting stay intact. [C2.2a summary generation](dev-notes/bot-c22a-summary-generation.md)
 adds a bounded one-shot SDK `compact()` call with tool-free material and durable attempt usage.
 [C2.2b Telegram `/compact`](dev-notes/bot-c22b-telegram-compact.md) queues the manual operation
-through the same Worker as ordinary prompts. `/cancel` cancels the active operation without
-clearing the queue; results show counts, never the summary text. Failed/unpublished summaries
+through the same Worker as ordinary prompts. [Exception-aware compaction](dev-notes/bot-exception-aware-compaction.md)
+now permits stable older failed/cancelled/truncated spans with paired tool history,
+preserving deterministic exception evidence, originals and versioned replay.
+The latest user span stays verbatim; unknown side effects are never automatically replayed.
+`/cancel` cancels the active operation without clearing the queue; results show counts, never the summary text. Failed/unpublished summaries
 may still consume tokens. Automatic compaction is not enabled. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
 keeps automatic/background compaction as a separate future slice.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest

@@ -18,13 +18,17 @@ MAX_SUMMARY_INPUT_CHARS = 128_000
 
 class CompactionRejected(ValueError):
     def __init__(
-        self, reason: Literal["no_boundary", "input_budget", "output", "not_smaller", "unsupported"]
+        self,
+        reason: Literal[
+            "no_boundary", "input_budget", "evidence_budget", "output", "not_smaller", "unsupported"
+        ],
     ):
         self.reason = reason
         super().__init__(
             {
                 "no_boundary": "没有可摘要的完整旧轮次；近期/未完成内容必须保留。",
                 "input_budget": "摘要材料超过本地输入预算；未裁切原文，未调用摘要模型。",
+                "evidence_budget": "异常证据提示超过摘要预算；未裁切证据，未调用摘要模型。",
                 "output": "摘要响应为空、截断、含工具调用或超过输出限制；未发布。",
                 "not_smaller": "摘要未缩小输入或保留内容仍超预算；未发布。",
                 "unsupported": "摘要材料包含暂不支持的非文本内容；未调用模型。",

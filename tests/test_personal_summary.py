@@ -49,7 +49,7 @@ async def test_summary_request_is_tool_free_audited_accounted_and_restored(tmp_p
     ]
     assert len(records) == 2
     assert "PRIVATE_OLD_REPLY" not in "".join(e.model_dump_json() for e in records)
-    assert entries[-1].data["version"] == 2
+    assert entries[-1].data["version"] == 3
     assert entries[-2].usage.cache_read == 20
     assert agent.cache_usage.cache_read == 20 and agent.cache_usage.summary_attempts == 1
     saved = path.read_bytes()

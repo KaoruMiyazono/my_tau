@@ -1,7 +1,6 @@
 """Offline characterization of no_boundary: no real sessions, credentials or HTTP."""
 
 import json
-import re
 import socket
 from pathlib import Path
 
@@ -121,28 +120,32 @@ async def refused_without_writes(agent, path, provider):
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "case",
-    [
-        "empty",
-        "only_latest",
-        "error",
-        "aborted",
-        "length",
-        "empty_stop",
-        "unanswered",
-        "tool_without_final",
-    ],
+    ["empty", "only_latest"],
 )
 async def test_no_boundary_refusal_precedes_summary_request_and_publication(tmp_path: Path, case):
-    messages = (
-        []
-        if case == "empty"
-        else complete(long=True)
-        if case == "only_latest"
-        else unfinished(case) + complete()
-    )
+    messages = [] if case == "empty" else complete(long=True)
     agent, _, provider, _, path = await restored(tmp_path, messages)
     await refused_without_writes(agent, path, provider)
     assert not provider.calls and agent.summary_attempt_count == agent.compaction_count == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case", ["error", "aborted", "length", "empty_stop", "unanswered", "tool_without_final"]
+)
+async def test_settled_exception_prefix_is_now_summarized_with_protected_evidence(
+    tmp_path: Path, case
+):
+    messages = unfinished(case) + complete()
+    messages[0].content = UserMessage(content="synthetic old request " * 600).content
+    agent, _, provider, _, path = await restored(tmp_path, messages)
+    before, history = path.read_bytes(), agent.history_messages
+    result = await agent.compact()
+    assert result.covered_messages == len(history) - 2
+    assert agent.history_messages == history and path.read_bytes().startswith(before)
+    assert agent.messages[-2:] == history[-2:] and "异常证据" in agent.messages[0].text
+    assert len(provider.calls) == 1 and provider.calls[0][3] == []
+    assert not (tmp_path / "replayed.txt").exists()
 
 
 @pytest.mark.anyio
@@ -174,14 +177,14 @@ async def test_clean_prefix_can_compact_once_without_hiding_failed_middle(tmp_pa
         tmp_path, complete("clean old", long=True) + unfinished(failure) + complete()
     )
     original = agent.history_messages
-    failed_user_id = agent.context_entry_ids[2]
+    kept_user_id = agent.context_entry_ids[-2]
     result = await agent.compact()
-    assert result.covered_messages == 2 and len(provider.calls) == 1
-    assert agent.context_entry_ids[1] == failed_user_id
-    assert agent.messages[1:] == original[2:] and agent.history_messages == original
-    assert "incomplete old request" not in provider.calls[0][2][0].text
-    assert "unanswered old request" not in provider.calls[0][2][0].text
-    # Once the clean prefix is replaced, the pinned span still prevents the next compaction.
+    assert result.covered_messages == len(original) - 2 and len(provider.calls) == 1
+    assert agent.context_entry_ids[1] == kept_user_id
+    assert agent.messages[-2:] == original[-2:] and agent.history_messages == original
+    assert "latest request" not in provider.calls[0][2][0].text
+    assert "异常证据" in agent.messages[0].text
+    # Only an old summary precedes the kept user now: do not summarize it alone.
     await refused_without_writes(agent, path, provider)
     assert agent.summary_attempt_count == agent.compaction_count == 1
 
@@ -211,25 +214,29 @@ async def test_unanswered_latest_turn_is_retained_while_clean_older_turn_compact
 
 
 @pytest.mark.anyio
-async def test_more_normal_turns_and_restart_do_not_unpin_earliest_error(tmp_path: Path):
-    provider = FakeProvider([_reply(f"normal later answer {i}") for i in range(3)])
-    agent, storage, _, config, path = await restored(
-        tmp_path, unfinished("error") + complete(), provider=provider
+async def test_more_normal_turns_and_restart_no_longer_pin_earliest_error(tmp_path: Path):
+    provider = FakeProvider(
+        [*[_reply(f"normal later answer {i}") for i in range(3)], _summary("brief synthetic work")]
     )
-    await refused_without_writes(agent, path, provider)
+    old = unfinished("error") + complete()
+    old[0].content = UserMessage(content="synthetic old request " * 600).content
+    agent, storage, _, config, path = await restored(tmp_path, old, provider=provider)
     for i in range(3):
         await agent.run(f"normal later request {i}")
-    assert len(agent.history_messages) == 10 and len(provider.calls) == 3
-    assert all(call[3] for call in provider.calls)  # business requests, never a tools=[] summary
-    await refused_without_writes(agent, path, provider)
+    original = agent.history_messages
+    await agent.compact()
+    assert len(original) == 10 and len(provider.calls) == 4
+    assert provider.calls[-1][3] == [] and "生成失败" in agent.messages[0].text
     fresh = FakeProvider([])
+    saved = path.read_bytes()
     reopened = await PersonalAgent.load(config, provider=fresh, storage=storage)
-    await refused_without_writes(reopened, path, fresh)
-    assert not fresh.calls and reopened.summary_attempt_count == reopened.compaction_count == 0
+    assert reopened.history_messages == original and path.read_bytes() == saved
+    assert "生成失败" in reopened.messages[0].text and not fresh.calls
+    assert reopened.summary_attempt_count == reopened.compaction_count == 1
 
 
 @pytest.mark.anyio
-async def test_telegram_reproduces_current_generic_diagnostic_without_a_summary_http_call(
+async def test_telegram_failed_then_normal_history_can_compact_without_echoing_summary(
     tmp_path: Path,
 ):
     peer = FakeTelegram()
@@ -237,12 +244,13 @@ async def test_telegram_reproduces_current_generic_diagnostic_without_a_summary_
         [
             [assistant_start(), assistant_error("synthetic upstream failure")],
             _reply("synthetic normal answer"),
+            _summary("MODEL_SUMMARY_NOT_ECHO"),
         ]
     )
     app = _app(tmp_path, peer, provider)
     await app.start()
     try:
-        await app.handle_update(update(1, "synthetic first question"))
+        await app.handle_update(update(1, "synthetic first question " * 500))
         await wait_text(peer, "模型未正常生成")
         await app.handle_update(update(2, "synthetic next question"))
         await wait_text(peer, "synthetic normal answer")
@@ -250,14 +258,15 @@ async def test_telegram_reproduces_current_generic_diagnostic_without_a_summary_
         path = tmp_path / "data" / "sessions" / f"{app.session_id}.jsonl"
         before = path.read_bytes()
         await app.handle_update(update(3, "/compact"))
-        feedback = await wait_text(peer, "未压缩：没有可摘要的完整旧轮次")
-        assert re.search(r"请求编号：[0-9a-f]{64}", feedback)
-        assert "上下文摘要/发布" in feedback
-        # Characterizes the current misleading presentation, not a proposed new UX contract.
-        assert "类别：原因未知" in feedback and "HTTP：未报告/不可确认" in feedback
-        assert "synthetic upstream failure" not in feedback
-        assert len(provider.calls) == 2 and path.read_bytes() == before
-        assert app.agent.summary_attempt_count == app.agent.compaction_count == 0
+        feedback = await wait_text(peer, "手动压缩完成")
+        assert (
+            "MODEL_SUMMARY_NOT_ECHO" not in feedback
+            and "synthetic upstream failure" not in feedback
+        )
+        assert len(provider.calls) == 3 and provider.calls[-1][3] == []
+        assert path.read_bytes().startswith(before) and "生成失败" in app.agent.messages[0].text
+        assert "synthetic upstream failure" not in provider.calls[-1][2][0].text
+        assert app.agent.summary_attempt_count == app.agent.compaction_count == 1
         assert app.failure is None and app.agent.persistence_error is None
     finally:
         await app.aclose()

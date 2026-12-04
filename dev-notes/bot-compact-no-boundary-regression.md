@@ -1,5 +1,7 @@
 # `/compact` 无安全切点：离线复现与回归
 
+> 本文是 `caa8dc1` 的历史复现记录。后续[异常历史压缩 B 段](bot-exception-aware-compaction.md)已修复早期异常永久阻塞，关联 characterization 已按新政策更新；本页旧结果不再代表最新运行行为。
+
 ## 1. 本次范围
 
 用户提供的反馈是：

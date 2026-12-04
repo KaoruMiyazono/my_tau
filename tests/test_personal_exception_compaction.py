@@ -1,32 +1,42 @@
 """Versioned exception-aware compaction; all histories/providers are disposable fakes."""
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
 from tau_agent.messages import AssistantMessage, Usage, UserMessage
-from tau_agent.session import CompactionEntry, CustomEntry
+from tau_agent.session import CompactionEntry, CustomEntry, MessageEntry, SessionInfoEntry
 from tau_ai import FakeProvider
 from tau_personal import PersonalAgent, SessionPersistenceError
 from tau_personal.persistence.evidence import digest_text
-from tau_personal.persistence.projection import plan_compaction, summary_prefix
+from tau_personal.persistence.projection import (
+    SUMMARY_NOTICE,
+    CompactionBoundaryError,
+    plan_compaction,
+    summary_prefix,
+)
 from tau_personal.persistence.summary import (
     ReportedUsage,
     SummaryFinish,
     SummaryStart,
     SummaryStartV2,
 )
-from tau_personal.runtime.compaction import summary_material, summary_system
+from tau_personal.runtime.compaction import CompactionRejected, summary_material, summary_system
 from tau_personal.runtime.context import ContextBudget
+from test_personal_compact_command import GateSummary
 from test_personal_compaction_boundaries import (
     complete,
     restored,
+    tool_span,
     unfinished,
 )
 from test_personal_compaction_boundaries import (
     no_external_network as no_external_network,
 )
+from test_personal_projection import _reply
+from test_personal_summary import _summary
 
 
 async def seeded(tmp_path, reason="error", *, provider=None):
@@ -224,3 +234,122 @@ async def test_bad_new_start_is_rejected_before_journal_append(tmp_path: Path):
     with pytest.raises(ValueError, match="material or evidence"):
         await journal.start_summary(bad)
     assert path.read_bytes() == before and len(await storage.read_all()) > 3
+
+
+@pytest.mark.anyio
+async def test_repeated_v3_compaction_keeps_evidence_without_hidden_body_replay(tmp_path: Path):
+    provider = FakeProvider(
+        [
+            _summary("first synthetic summary"),
+            _reply("new answer"),
+            _summary("second synthetic summary"),
+        ]
+    )
+    agent, storage, _, config, path = await seeded(tmp_path, provider=provider)
+    await agent.compact()
+    await agent.run("new user request")
+    original = agent.history_messages
+    with pytest.raises(ValueError, match="Legacy publication"):
+        plan_compaction(await storage.read_all(), agent.context_entry_ids[-2], policy_version=1)
+    await agent.compact()
+    material = provider.calls[-1][2][0].text
+    assert "synthetic old request" not in material and "SECRET_ERROR_BODY" not in material
+    assert len(json.loads(material)["archive_evidence"]) == 1
+    assert "生成失败" in agent.messages[0].text and agent.history_messages == original
+    assert agent.compaction_count == agent.summary_attempt_count == 2
+    assert agent.cache_usage.cache_read == 40
+    saved = path.read_bytes()
+    fresh = FakeProvider([])
+    reopened = await PersonalAgent.load(config, provider=fresh, storage=storage)
+    assert reopened.messages == agent.messages and reopened.cache_usage == agent.cache_usage
+    assert path.read_bytes() == saved and not fresh.calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy", [1, 2])
+async def test_legacy_checkpoint_upgrades_with_archived_tool_error_metadata_only(
+    tmp_path: Path, legacy
+):
+    agent, storage, _, config, _ = await restored(
+        tmp_path, tool_span(recovered=True) + complete(long=True)
+    )
+    if legacy == 1:
+        await agent.publish_compaction(
+            agent.plan_compaction(agent.context_entry_ids[-2]), summary="legacy synthetic summary"
+        )
+    else:
+        await publish_fixture(agent, storage, policy=1, text="legacy synthetic summary")
+    provider = FakeProvider([_reply("new answer"), _summary("new synthetic summary")])
+    agent = await PersonalAgent.load(config, provider=provider, storage=storage)
+    await agent.run("new user request")
+    await agent.compact()
+    material = provider.calls[-1][2][0].text
+    assert "synthetic failed tool result" not in material
+    assert json.loads(material)["archive_evidence"][0]["tool_error_or_unconfirmed"] is True
+    assert "工具报告错误或原结果未确认" in agent.messages[0].text
+    assert agent.summary_attempt_count == (1 if legacy == 1 else 2)
+    assert agent.cache_usage.cache_read == (20 if legacy == 1 else 40)
+    assert not (tmp_path / "replayed.txt").exists()
+
+
+@pytest.mark.anyio
+async def test_oversized_evidence_refuses_before_summary_start(tmp_path: Path, monkeypatch):
+    agent, _, provider, _, path = await seeded(tmp_path)
+    monkeypatch.setattr("tau_personal.runtime.agent.MAX_SUMMARY_CHARS", 1)
+    before = path.read_bytes()
+    with pytest.raises(CompactionRejected) as caught:
+        await agent.compact()
+    assert caught.value.reason == "evidence_budget"
+    assert not provider.calls and agent.summary_attempt_count == 0
+    assert path.read_bytes() == before
+
+
+@pytest.mark.anyio
+async def test_final_budget_includes_evidence_and_failed_publication_keeps_usage(
+    tmp_path: Path, monkeypatch
+):
+    agent, storage, _, _, path = await seeded(tmp_path)
+    plan = plan_compaction(await storage.read_all(), agent.context_entry_ids[-2], policy_version=2)
+    overhead = len(summary_prefix(plan)) - len(SUMMARY_NOTICE)
+    cap = overhead + 50
+    provider = FakeProvider([_summary("x" * (cap - 1))])
+    agent = await PersonalAgent.load(agent._config, provider=provider, storage=storage)
+    monkeypatch.setattr("tau_personal.runtime.agent.MAX_SUMMARY_CHARS", cap)
+    monkeypatch.setattr("tau_personal.persistence.projection.MAX_SUMMARY_CHARS", cap)
+    original = agent.history_messages
+    with pytest.raises(CompactionRejected) as caught:
+        await agent.compact()
+    assert caught.value.reason == "not_smaller"
+    assert len(provider.calls) == 1 and agent.summary_attempt_count == 1
+    assert agent.compaction_count == 0 and agent.cache_usage.cache_read == 20
+    assert agent.history_messages == original and path.exists()
+
+
+@pytest.mark.anyio
+async def test_exception_summary_cancel_awaits_cleanup_and_never_replays(tmp_path: Path):
+    provider = GateSummary()
+    agent, storage, _, config, _ = await seeded(tmp_path, provider=provider)
+    original = agent.history_messages
+    task = asyncio.create_task(agent.compact())
+    await asyncio.wait_for(provider.entered.wait(), 5)
+    with pytest.raises(RuntimeError):
+        await agent.run("must not overlap")
+    agent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.closed and agent.history_messages == original
+    assert agent.summary_attempt_count == 1 and agent.compaction_count == 0
+    fresh = FakeProvider([])
+    reopened = await PersonalAgent.load(config, provider=fresh, storage=storage)
+    assert reopened.history_messages == original and not fresh.calls
+    assert reopened.summary_attempt_count == 1 and reopened.compaction_count == 0
+
+
+def test_new_policy_still_rejects_unpaired_tool_history():
+    messages = tool_span()[:2] + complete()
+    entries = [SessionInfoEntry(cwd="synthetic-workspace")]
+    for message in messages:
+        entries.append(MessageEntry(parent_id=entries[-1].id, message=message))
+    with pytest.raises(CompactionBoundaryError) as caught:
+        plan_compaction(entries, entries[3].id, policy_version=2)
+    assert caught.value.reason == "unsettled_tool_batch"

@@ -29,23 +29,28 @@ from tau_agent.provider_events import (
 from tau_agent.session import CompactionEntry, SessionStorage
 from tau_agent.turns import AgentTurnContext
 from tau_coding.tools import ImageSupportState, create_coding_tools
-from tau_personal.persistence.projection import MAX_SUMMARY_CHARS, CompactionPlan
+from tau_personal.persistence.projection import (
+    MAX_SUMMARY_CHARS,
+    SUMMARY_NOTICE,
+    CompactionPlan,
+    summary_prefix,
+)
 from tau_personal.persistence.session import SessionJournal, SessionPersistenceError
 from tau_personal.persistence.summary import (
     ReportedUsage,
     SummaryFinish,
-    SummaryStart,
+    SummaryStartV2,
     usable_usage,
 )
 from tau_personal.runtime.compaction import (
     MAX_SUMMARY_INPUT_CHARS,
     MAX_SUMMARY_INPUT_TOKENS,
-    SUMMARY_SYSTEM,
     CompactionRejected,
     CompactionResult,
     SummaryModelError,
     digest,
     summary_material,
+    summary_system,
 )
 from tau_personal.runtime.context import (
     DEFAULT_MAX_OUTPUT_TOKENS,
@@ -317,17 +322,18 @@ class PersonalAgent:
         ):
             if isinstance(message, UserMessage):
                 try:
-                    plan = journal.plan_compaction(entry_id)
+                    plan = journal.plan_compaction(entry_id, policy_version=2)
                 except ValueError:
                     continue
                 break
         if plan is None:
             raise CompactionRejected("no_boundary")
         material, omitted = summary_material(plan)
+        system = summary_system(plan)
+        if len(summary_prefix(plan)) - len(SUMMARY_NOTICE) >= MAX_SUMMARY_CHARS:
+            raise CompactionRejected("evidence_budget")
         summary_messages: list[AgentMessage] = [UserMessage(content=material)]
-        estimate = self._context_budget.estimate(
-            system=SUMMARY_SYSTEM, messages=summary_messages, tools=[]
-        )
+        estimate = self._context_budget.estimate(system=system, messages=summary_messages, tools=[])
         if (
             estimate.state == "over_limit"
             or estimate.total_tokens > MAX_SUMMARY_INPUT_TOKENS
@@ -337,12 +343,13 @@ class PersonalAgent:
         before = self.context_usage.total_tokens
         retained = len(self.messages) - len(plan.source_entry_ids)
         attempt_id = await journal.start_summary(
-            SummaryStart(
+            SummaryStartV2(
+                evidence_digest=digest(plan.evidence_json),
                 first_kept_entry_id=plan.first_kept_entry_id,
                 source_head_id=plan.head_id,
                 source_digest=plan.source_digest,
                 source_entry_ids=list(plan.source_entry_ids),
-                payload_digest=digest(SUMMARY_SYSTEM + "\n" + material),
+                payload_digest=digest(system + "\n" + material),
                 omitted_thinking_ids=list(omitted),
                 model=self._config.model.strip(),
                 input_tokens_estimate=estimate.total_tokens,
@@ -362,7 +369,7 @@ class PersonalAgent:
             async with asyncio.timeout(self._config.run_timeout_seconds):
                 stream = self._provider.stream_response(
                     model=self._config.model.strip(),
-                    system=SUMMARY_SYSTEM,
+                    system=system,
                     messages=summary_messages,
                     tools=[],
                     signal=self._summary_signal,
@@ -439,9 +446,10 @@ class PersonalAgent:
             saving.result()
             if cancelled:
                 raise asyncio.CancelledError
-        fresh = journal.plan_compaction(plan.first_kept_entry_id)
+        fresh = journal.plan_compaction(plan.first_kept_entry_id, policy_version=2)
         if (
-            fresh.source_entry_ids != plan.source_entry_ids
+            fresh.evidence_json != plan.evidence_json
+            or fresh.source_entry_ids != plan.source_entry_ids
             or fresh.messages_to_summarize != plan.messages_to_summarize
         ):
             raise CompactionRejected("not_smaller")

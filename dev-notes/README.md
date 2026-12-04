@@ -4,9 +4,9 @@
 
 ## 当前方向
 
-- **实施中**：[`bot-exception-aware-compaction.md`](bot-exception-aware-compaction.md)，异常历史压缩的版本兼容、证据与验证记录；当前先完成协议基础，生成/前端接入见分段状态。
+- **实施中**：[`bot-exception-aware-compaction.md`](bot-exception-aware-compaction.md)，异常历史压缩的版本兼容、证据与验证记录；协议基础与生成链路已完成，前端拒绝解释见分段状态。
 
-- **待实现设计**：[`bot-failed-span-compaction-plan.md`](bot-failed-span-compaction-plan.md)，参考 Tau/Pi 放宽异常旧跨度的压缩限制；定义稳定快照、异常证据、版本兼容、诊断与验收，不代表已修改运行时。
+- **设计基线**：[`bot-failed-span-compaction-plan.md`](bot-failed-span-compaction-plan.md)，参考 Tau/Pi 的异常历史压缩设计；实现状态以实施记录为准，不将提案直接视为已交付。
 
 - [`bot-compact-no-boundary-regression.md`](bot-compact-no-boundary-regression.md)：离线复现 `/compact` 无安全切点；覆盖早期失败轮阻塞、正常压缩、工具错误后恢复与当前通用诊断，不改运行时策略、不读取真实会话。
 
