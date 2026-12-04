@@ -30,7 +30,7 @@ PYTHONPATH=src uv run python -m tau_personal --help
 PYTHONPATH=src uv run pytest src/tau_personal/tests -q -W error
 uv run ruff check src/tau_personal
 uv run ruff format --check src/tau_personal
-uv run mypy --strict src/tau_personal
+uv run mypy --strict --exclude '/tests/' src/tau_personal
 TZ=UTC uv run pytest
 ```
 

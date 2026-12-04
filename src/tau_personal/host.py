@@ -1,0 +1,207 @@
+"""Thin public-API owner of a native Tau coding session, not another agent runtime."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from tau_agent.events import MessageEndEvent
+from tau_agent.messages import AssistantMessage
+from tau_agent.provider import ModelProvider
+from tau_agent.session import JsonlSessionStorage
+from tau_coding.extensions.api import NullUiBridge
+from tau_coding.paths import TauPaths
+from tau_coding.provider_config import OpenAICompatibleProviderConfig, ProviderSettings
+from tau_coding.resources import TauResourcePaths
+from tau_coding.session import CodingSession, CodingSessionConfig
+from tau_coding.session_manager import SessionManager
+from tau_coding.session_preparation import prepare_coding_session
+
+Operation = Literal["prompt", "compact", "new"]
+
+
+@dataclass(frozen=True, slots=True)
+class HostSettings:
+    cwd: Path
+    data_dir: Path
+    model: str
+    context_window_tokens: int
+    max_output_tokens: int = 16384
+    trust_project: bool = False
+    skills_enabled: bool = False
+    extensions_enabled: bool = False
+    extension_paths: tuple[Path, ...] = ()
+    project_extensions_enabled: bool = False
+    auto_compact_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.cwd.is_dir() or not self.model.strip():
+            raise ValueError("Invalid coding-session settings")
+        if (
+            type(self.context_window_tokens) is not int
+            or type(self.max_output_tokens) is not int
+            or not 0 < self.max_output_tokens < self.context_window_tokens
+        ):
+            raise ValueError("Invalid explicit model budget")
+        if self.extension_paths and not self.extensions_enabled:
+            raise ValueError("Explicit extensions require opt-in")
+        if self.project_extensions_enabled and not (self.extensions_enabled and self.trust_project):
+            raise ValueError("Project extensions require explicit trust and opt-in")
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult:
+    ok: bool
+    text: str
+
+
+class CodingSessionHost:
+    """Borrow a provider; native SessionManager/Storage remain history owners."""
+
+    def __init__(self, settings: HostSettings, provider: ModelProvider) -> None:
+        self.settings = settings
+        self.provider = provider
+        self.paths = TauPaths(
+            home=settings.data_dir / "tau", agents_home=settings.data_dir / "agents"
+        )
+        self.manager = SessionManager(self.paths)
+        self.session: CodingSession
+        self._lock = asyncio.Lock()
+        self._closed = False
+
+    @classmethod
+    async def open(cls, settings: HostSettings, provider: ModelProvider) -> CodingSessionHost:
+        host = cls(settings, provider)
+        host.session = await host._prepare(fresh=False)
+        return host
+
+    async def _prepare(self, *, fresh: bool) -> CodingSession:
+        settings = self.settings
+        record = None if fresh else self.manager.latest_session_for_cwd(settings.cwd)
+        created = record is None
+        if record is None:
+            record = self.manager.prepare_session(
+                cwd=settings.cwd, model=settings.model, provider_name="personal", title="Telegram"
+            )
+        elif not record.path.is_file():
+            raise RuntimeError("Native session transcript missing; refusing silent replacement")
+        metadata = OpenAICompatibleProviderConfig(
+            name="personal",
+            models=(settings.model,),
+            default_model=settings.model,
+            context_windows={settings.model: settings.context_window_tokens},
+            max_retries=0,
+        )
+        prepared = await prepare_coding_session(
+            CodingSessionConfig(
+                provider=self.provider,
+                model=settings.model,
+                storage=JsonlSessionStorage(record.path),
+                cwd=settings.cwd,
+                session_id=record.id,
+                session_manager=self.manager,
+                provider_name="personal",
+                requested_model=settings.model,
+                provider_settings=ProviderSettings(
+                    default_provider="personal", providers=(metadata,)
+                ),
+                # A static borrowed provider needs metadata, not native credential reload.
+                runtime_provider_config=None,
+                owns_initial_provider=False,
+                resource_paths=TauResourcePaths(
+                    root=self.paths.home,
+                    cwd=settings.cwd,
+                    agents_root=self.paths.agents_home,
+                    paths=self.paths,
+                ),
+                trust_override="approve" if settings.trust_project else "decline",
+                trust_interactive=False,
+                skills_enabled=settings.skills_enabled,
+                extensions_enabled=settings.extensions_enabled,
+                extension_paths=settings.extension_paths,
+                project_extensions_enabled=settings.project_extensions_enabled,
+                auto_compact_enabled=settings.auto_compact_enabled,
+            )
+        )
+        try:
+            session = await prepared.adopt()
+        except BaseException:
+            await prepared.abort()
+            raise
+        try:
+            if created:
+                self.manager.index_session(record)
+            # Fixed title suppresses native auto-naming model calls, including old untitled data.
+            await session.set_session_name("Telegram")
+            session.extension_runtime.set_ui_bridge(NullUiBridge())
+            await session.emit_pending_session_start()
+        except BaseException:
+            await session.aclose()
+            raise
+        return session
+
+    async def execute(self, operation: Operation, text: str = "") -> RunResult:
+        if self._closed or self._lock.locked():
+            raise RuntimeError("CodingSession owner is closed or busy")
+        async with self._lock:
+            if operation == "new":
+                candidate = await self._prepare(fresh=True)
+                previous, self.session = self.session, candidate
+                await previous.aclose()
+                return RunResult(True, "已建立新会话；原生旧会话仍保留。")
+            if operation == "compact":
+                try:
+                    result = await self.session.compact_detailed()
+                except ValueError:
+                    return RunResult(
+                        False,
+                        "未压缩：原生压缩未满足条件；未转发错误正文。可能已有摘要用量。",
+                    )
+                return RunResult(
+                    True,
+                    f"压缩完成：替换 {result.replaced_entry_count} 条上下文；"
+                    f"token 估算 {result.tokens_before} → {result.estimated_tokens_after}。"
+                    "原始会话保留；摘要正文不回显。",
+                )
+            if operation != "prompt" or not text.strip() or len(text) > 16000:
+                raise ValueError("Invalid frontend request")
+            last: AssistantMessage | None = None
+            async for event in self.session.prompt(text):
+                if isinstance(event, MessageEndEvent) and isinstance(
+                    event.message, AssistantMessage
+                ):
+                    last = event.message
+            if last is None:
+                return RunResult(True, "请求已由原生输入流程处理；无最终文本回复。")
+            if last.stop_reason != "stop":
+                label = {"length": "输出截断", "aborted": "已取消", "error": "模型调用失败"}.get(
+                    last.stop_reason, "未产生正常最终回答"
+                )
+                return RunResult(False, label + "；原始状态由 CodingSession 保存，未转发错误正文。")
+            return RunResult(True, last.text or "模型未返回可显示的文本。")
+
+    def cancel(self) -> None:
+        self.session.cancel()
+
+    def status_text(self) -> str:
+        session = self.session
+        usage, stats = session.context_usage, session.session_stats
+        return (
+            f"后端：Tau CodingSession；窗口 {session.context_window_tokens} tokens"
+            f"（显式配置）；输出设置 {self.settings.max_output_tokens}。\n"
+            f"原生上下文估算 {usage.total_tokens} tokens；投影 {len(session.messages)} 条；"
+            f"原生条目 {len(session.state.entries)}。\n"
+            f"原生统计：输入 {stats.input_tokens} / 输出 {stats.output_tokens}；"
+            f"缓存读 {stats.cached_input_tokens} / 写 {stats.cache_write_tokens}。"
+            "原生数值不区分所有未上报/零值，不是完整账单。\n"
+            f"扩展 {len(session.extension_names)}；资源诊断 {len(session.resource_diagnostics)}。"
+        )
+
+    async def aclose(self) -> None:
+        if self._lock.locked():
+            raise RuntimeError("Drain the owner task before closing CodingSession")
+        if not self._closed:
+            self._closed = True
+            await self.session.aclose()
