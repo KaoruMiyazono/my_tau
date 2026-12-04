@@ -163,7 +163,6 @@ def recovered_diagnostic(request_id: str, status: str) -> RequestDiagnostic | No
     """Status-only recovery deliberately cannot recreate HTTP details."""
     pair = {
         "model_error": (FailureStage.MODEL, FailureCategory.UNKNOWN),
-        "compaction_rejected": (FailureStage.COMPACTION, FailureCategory.UNKNOWN),
         "storage_error": (FailureStage.STORAGE, FailureCategory.STORAGE),
         "context_limit": (FailureStage.MODEL, FailureCategory.CONTEXT_LIMIT),
         "timeout": (FailureStage.REQUEST, FailureCategory.TIMEOUT),

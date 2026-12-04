@@ -32,6 +32,7 @@ from tau_coding.tools import ImageSupportState, create_coding_tools
 from tau_personal.persistence.projection import (
     MAX_SUMMARY_CHARS,
     SUMMARY_NOTICE,
+    CompactionBoundaryError,
     CompactionPlan,
     summary_prefix,
 )
@@ -317,17 +318,28 @@ class PersonalAgent:
         await journal.prepare(model=self._config.model.strip())
         self._harness.replace_messages(journal.messages)
         plan = None
+        rejected_boundaries: set[str] = set()
         for entry_id, message in reversed(
             tuple(zip(self.context_entry_ids, self.messages, strict=True))
         ):
             if isinstance(message, UserMessage):
                 try:
                     plan = journal.plan_compaction(entry_id, policy_version=2)
-                except ValueError:
+                except CompactionBoundaryError as exc:
+                    rejected_boundaries.add(exc.reason)
                     continue
+                except ValueError:
+                    raise CompactionRejected("invalid_history") from None
                 break
         if plan is None:
-            raise CompactionRejected("no_boundary")
+            reason: Literal["unsettled_tool_batch", "summary_only", "no_old_prefix"] = (
+                "unsettled_tool_batch"
+                if "unsettled_tool_batch" in rejected_boundaries
+                else "summary_only"
+                if "summary_only" in rejected_boundaries
+                else "no_old_prefix"
+            )
+            raise CompactionRejected(reason)
         material, omitted = summary_material(plan)
         system = summary_system(plan)
         if len(summary_prefix(plan)) - len(SUMMARY_NOTICE) >= MAX_SUMMARY_CHARS:
@@ -419,7 +431,11 @@ class PersonalAgent:
         except TimeoutError:
             status = "timeout"
             raise
-        except (CompactionRejected, SummaryModelError):
+        except CompactionRejected as exc:
+            exc.phase = "response_received" if last is not None else "attempt_started"
+            status = "model_error"
+            raise
+        except SummaryModelError:
             status = "model_error"
             raise
         finally:
@@ -446,13 +462,16 @@ class PersonalAgent:
             saving.result()
             if cancelled:
                 raise asyncio.CancelledError
-        fresh = journal.plan_compaction(plan.first_kept_entry_id, policy_version=2)
+        try:
+            fresh = journal.plan_compaction(plan.first_kept_entry_id, policy_version=2)
+        except ValueError:
+            raise CompactionRejected("source_changed", phase="response_received") from None
         if (
             fresh.evidence_json != plan.evidence_json
             or fresh.source_entry_ids != plan.source_entry_ids
             or fresh.messages_to_summarize != plan.messages_to_summarize
         ):
-            raise CompactionRejected("not_smaller")
+            raise CompactionRejected("source_changed", phase="response_received")
         try:
             entry = await journal.publish_compaction(
                 fresh,
@@ -463,7 +482,7 @@ class PersonalAgent:
                 usage=finish.usage,
             )
         except ValueError:
-            raise CompactionRejected("not_smaller") from None
+            raise CompactionRejected("not_smaller", phase="response_received") from None
         self._harness.replace_messages(journal.messages)
         return CompactionResult(
             entry.id,

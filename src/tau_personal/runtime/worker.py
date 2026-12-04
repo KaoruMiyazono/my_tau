@@ -106,6 +106,7 @@ class ConversationWorker:
         self.failure: BaseException | None = None
         self.last_request_error: Exception | None = None
         self.last_diagnostic: RequestDiagnostic | None = None
+        self.last_compaction_notice: str | None = None
         self.last_observer_error: Exception | None = None
         self._unsubscribe = agent.subscribe(self._observe)
 
@@ -338,15 +339,11 @@ class ConversationWorker:
                 raise
             status = OutcomeStatus.CANCELLED
         except CompactionRejected as exc:
-            self.last_request_error = exc
             return RequestOutcome(
                 identity,
                 session_id,
                 OutcomeStatus.COMPACTION_REJECTED,
-                reply=f"未压缩：{exc}",
-                diagnostic=RequestDiagnostic(
-                    identity.token, FailureStage.COMPACTION, FailureCategory.UNKNOWN
-                ),
+                reply=exc.status_text(identity.token),
             )
         except SummaryModelError as exc:
             self.last_request_error = exc
@@ -423,6 +420,10 @@ class ConversationWorker:
 
     async def _finish(self, job: _Job, outcome: RequestOutcome) -> None:
         await self._ledger.finish(job.request.identity, outcome.status)
+        if job.request.kind == "compact":
+            self.last_compaction_notice = (
+                outcome.reply if outcome.status == OutcomeStatus.COMPACTION_REJECTED else None
+            )
         if outcome.diagnostic is not None:
             self.last_diagnostic = outcome.diagnostic
         self._resolve(job.ticket, outcome)
@@ -446,7 +447,6 @@ class ConversationWorker:
             and claim.status
             in {
                 OutcomeStatus.MODEL_ERROR,
-                OutcomeStatus.COMPACTION_REJECTED,
                 OutcomeStatus.CONTEXT_LIMIT,
             }
         ):
@@ -459,6 +459,12 @@ class ConversationWorker:
                 identity,
                 claim.session_id,
                 claim.status,
+                reply=(
+                    "该压缩请求此前未发布；具体原因与摘要调用/用量阶段未从状态账本恢复。"
+                    "本次未重新执行摘要。\n请求编号：" + identity.token
+                    if claim.status == OutcomeStatus.COMPACTION_REJECTED
+                    else None
+                ),
                 diagnostic=diagnostic,
             ),
         )

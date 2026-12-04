@@ -139,7 +139,10 @@ through the same Worker as ordinary prompts. [Exception-aware compaction](dev-no
 now permits stable older failed/cancelled/truncated spans with paired tool history,
 preserving deterministic exception evidence, originals and versioned replay.
 The latest user span stays verbatim; unknown side effects are never automatically replayed.
-`/cancel` cancels the active operation without clearing the queue; results show counts, never the summary text. Failed/unpublished summaries
+`/cancel` cancels the active operation without clearing the queue; results show counts, never the summary text.
+Expected compaction refusals report a fixed reason and whether the summary flow was
+not started, started, or received a response; they are not generic unknown HTTP failures.
+Restarted status-only deduplication does not invent lost reason or usage details. Failed/unpublished summaries
 may still consume tokens. Automatic compaction is not enabled. The [next-stage policy](dev-notes/bot-next-vibe-coding-policy.md)
 keeps automatic/background compaction as a separate future slice.
 [`/status` cache usage](dev-notes/bot-cache-usage.md) separately reports the latest

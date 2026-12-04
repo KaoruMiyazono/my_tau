@@ -1,6 +1,8 @@
 # C2 学习指南：从完整历史到 Telegram `/compact`
 
-本文对照当前 `bot` 分支的 C2 实现，重点解释最近新增的 **C2.2a 摘要生成**和 **C2.2b Worker/Telegram 接入**，并把它们与 C2.1 的投影基础串起来。
+本文对照 C2 初始实现，重点解释 **C2.2a 摘要生成**和 **C2.2b Worker/Telegram 接入**，并把它们与 C2.1 的投影基础串起来。
+
+> 后续[异常历史压缩升级](../dev-notes/bot-exception-aware-compaction.md)已放开稳定旧跨度的失败/取消/截断限制，增加材料/start v2、generated 收据 v3 和确定性异常证据；预期拒绝也不再统一显示“原因未知”。下文关于成功旧轮次与 generated 收据 v2 的说明是历史基线；显式 SDK 手工摘要仍保留旧契约。
 
 相关提交：
 

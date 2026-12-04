@@ -4,7 +4,7 @@
 
 ## 当前方向
 
-- **实施中**：[`bot-exception-aware-compaction.md`](bot-exception-aware-compaction.md)，异常历史压缩的版本兼容、证据与验证记录；协议基础与生成链路已完成，前端拒绝解释见分段状态。
+- **已完成**：[`bot-exception-aware-compaction.md`](bot-exception-aware-compaction.md)，异常历史压缩 A/B/C：版本兼容、确定性证据、生成/恢复与准确拒绝反馈；含分段验证和已知限制。
 
 - **设计基线**：[`bot-failed-span-compaction-plan.md`](bot-failed-span-compaction-plan.md)，参考 Tau/Pi 的异常历史压缩设计；实现状态以实施记录为准，不将提案直接视为已交付。
 

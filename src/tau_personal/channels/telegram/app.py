@@ -383,6 +383,10 @@ class TelegramApplication:
 
     def _diagnostic_status(self) -> str:
         lines = []
+        if self._worker is not None and self._worker.last_compaction_notice is not None:
+            lines.append(
+                "最近压缩未发布（预期拒绝，本进程）：\n" + self._worker.last_compaction_notice
+            )
         if self._worker is not None and self._worker.last_diagnostic is not None:
             lines.append("最近执行诊断（本进程）：\n" + self._worker.last_diagnostic.status_text())
         if self.last_diagnostic is not None:

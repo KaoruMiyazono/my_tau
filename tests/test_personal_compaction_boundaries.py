@@ -108,8 +108,8 @@ async def refused_without_writes(agent, path, provider):
     )
     with pytest.raises(CompactionRejected) as caught:
         await agent.compact()
-    assert caught.value.reason == "no_boundary"
-    assert "没有可摘要的完整旧轮次" in str(caught.value)
+    assert caught.value.reason in {"no_old_prefix", "summary_only"}
+    assert caught.value.phase == "before_attempt"
     assert path.read_bytes() == before
     assert agent.history_messages == history and agent.messages == projection
     assert len(provider.calls) == calls and agent.summary_attempt_count == attempts
