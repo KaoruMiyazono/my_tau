@@ -81,7 +81,8 @@ def setup(tau: ExtensionAPI) -> None:
             description=(
                 "按本地 YYYY-MM-DD 查询指定用户的只读腕表上报摘要；date 必填，user_id 可选。"
                 "多个用户先追问，不猜身份；今天状态先 watch_status，再调用本工具。"
-                "步数/卡路里是上报值之和，可能重复，不等于真实日总量；不提供诊断。"
+                "步数/卡路里返回最新有效累计读数与时间，不逐条求和；"
+                "仅在无回退/冲突且有两个有效时刻时给首末读数差，不等于真实日总量；不提供诊断。"
             ),
             parameters={
                 "type": "object",

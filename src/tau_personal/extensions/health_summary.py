@@ -7,9 +7,10 @@ import io
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from datetime import date as Date
-from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
 from pathlib import Path
 
 from tau_personal.extensions.watch_data import NO_ROOT, READ_ERROR, UID, data_file
@@ -29,6 +30,7 @@ _METRICS = {
     "systolic": ("血压收缩", "原始上报单位"),
     "diastolic": ("血压舒张", "原始上报单位"),
 }
+_CUMULATIVE = frozenset({"step", "calorie"})
 
 
 def _number(text: str | None) -> Decimal | None:
@@ -64,8 +66,6 @@ class _Metric:
         label, unit = _METRICS[key]
         if not self.count or self.low is None or self.high is None:
             return f"{label}：无可统计样本。"
-        if key in {"step", "calorie"}:
-            return f"{label}上报值之和：{_fmt(self.total)} {unit}（{self.count} 条）。"
         count = f"有效样本 {self.count}；" if key in {"heart", "spo2"} else f"样本 {self.count}；"
         return (
             f"{label}：{count}最小/平均/最大 {_fmt(self.low)}/"
@@ -73,9 +73,73 @@ class _Metric:
         )
 
 
+def _counter_time(received: datetime) -> datetime:
+    if received.tzinfo is not None:
+        received = received.astimezone(UTC)
+    return received.replace(tzinfo=None)
+
+
+@dataclass
+class _Counter:
+    readings: list[tuple[datetime, Decimal]] = field(default_factory=list)
+
+    def add(self, value: Decimal, received: datetime) -> None:
+        self.readings.append((received, value))
+
+    def render(self, key: str) -> str:
+        label, unit = _METRICS[key]
+        if not self.readings:
+            return f"{label}：无有效累计读数。"
+        if len({received.tzinfo is None for received, _ in self.readings}) > 1:
+            return f"{label}：上报时间混合有/无时区，无法确认最新累计读数与观测期间净增量。"
+        ordered = sorted(self.readings, key=lambda reading: _counter_time(reading[0]))
+        first, last = ordered[0], ordered[-1]
+        conflicts = False
+        latest_conflict = False
+        decreased = False
+        previous = None
+        instants = 0
+        for instant, group in groupby(ordered, key=lambda reading: _counter_time(reading[0])):
+            instants += 1
+            values = {value for _, value in group}
+            if len(values) > 1:
+                conflicts = True
+                if instant == _counter_time(last[0]):
+                    latest_conflict = True
+                continue
+            value = next(iter(values))
+            if previous is not None and value < previous:
+                decreased = True
+            previous = value
+        if latest_conflict:
+            return (
+                f"{label}：最近有效上报同一时刻存在不同累计值，无法确定唯一最新读数；"
+                f"received_local={last[0].isoformat()}；不计算观测期间净增量。"
+            )
+        result = (
+            f"{label}最新有效累计读数：{_fmt(last[1])} {unit}；"
+            f"received_local={last[0].isoformat()}（有效上报 {len(ordered)} 条）。"
+        )
+        if conflicts:
+            return result + "同一时刻存在累计值冲突，不计算观测期间净增量。"
+        if decreased:
+            return result + "观察到累计读数回退，可能重置或异常，不计算观测期间净增量。"
+        if instants < 2:
+            return result + "有效读数仅一个时刻，无法计算观测期间净增量。"
+        return (
+            result + f"观测期间读数净增量：{_fmt(last[1] - first[1])} {unit}；"
+            f"{first[0].isoformat()} ～ {last[0].isoformat()}（仅首末差，假定计数连续）。"
+        )
+
+
 @dataclass
 class _Report:
-    metrics: dict[str, _Metric] = field(default_factory=lambda: {k: _Metric() for k in _METRICS})
+    metrics: dict[str, _Metric] = field(
+        default_factory=lambda: {k: _Metric() for k in _METRICS if k not in _CUMULATIVE}
+    )
+    counters: dict[str, _Counter] = field(
+        default_factory=lambda: {k: _Counter() for k in _CUMULATIVE}
+    )
     earliest: datetime | None = None
     latest: datetime | None = None
     battery: tuple[datetime, Decimal, datetime] | None = None
@@ -99,16 +163,18 @@ class _Report:
         local = received.replace(tzinfo=None)
         self.earliest = local if self.earliest is None else min(self.earliest, local)
         self.latest = local if self.latest is None else max(self.latest, local)
-        for key, metric in self.metrics.items():
+        for key in _METRICS:
             if key in {"heart", "spo2", "step"} and flags.get(key) is not True:
                 continue
             value = _number(row.get(key))
             if value is not None:
                 if key in {"heart", "spo2"} and value <= 0:
                     continue
-                if key == "step" and value < 0:
-                    continue
-                metric.add(value)
+                if key in _CUMULATIVE:
+                    if value >= 0:
+                        self.counters[key].add(value, received)
+                else:
+                    self.metrics[key].add(value)
         battery = _number(row.get("battery"))
         if battery is not None and (self.battery is None or local >= self.battery[0]):
             self.battery = (local, battery, received)
@@ -116,14 +182,21 @@ class _Report:
     def render(self, uid: str, day: str) -> str:
         if self.limited:
             return LIMIT
-        if not any(m.count for m in self.metrics.values()) and self.battery is None:
+        if (
+            not any(m.count for m in self.metrics.values())
+            and not any(counter.readings for counter in self.counters.values())
+            and self.battery is None
+        ):
             if self.skipped:
                 return "该日期数据暂不可用（读取失败、损坏或正在追加），不能据此认定没有采集。"
             if self.recorded:
                 return "该日期有记录，但没有可统计的有效指标（缺失不等于 0）。"
             return NO_DATA
         lines = [f"{day} 用户 {uid}：腕表上报摘要（非诊断）"]
-        lines.extend(metric.render(key) for key, metric in self.metrics.items())
+        lines.extend(
+            self.counters[key].render(key) if key in _CUMULATIVE else self.metrics[key].render(key)
+            for key in _METRICS
+        )
         if self.battery is not None:
             _, value, received = self.battery
             lines.append(f"电量最后值：{_fmt(value)} %；received_local={received.isoformat()}。")
@@ -135,8 +208,11 @@ class _Report:
                 f"{self.latest.isoformat(timespec='seconds')}。"
             )
         lines.append(
-            "步数/卡路里仅按记录求和，未去重；累计值或重复上报会重复计数，不代表已核实的真实日总量。"
-            "未核实单位不换算；无效标记/非有限数值不统计；缺失值不当作 0，"
+            "步数/卡路里按累计读数处理，不逐条相加；"
+            "最新按 received_local 接收时间选取，不保证实时测量。"
+            "期间增量仅为该指标首末有效观测读数差，假定计数连续；采样缺口可能隐藏重置，"
+            "不等于完整小时增量或已核实的真实日总量。未核实计数周期和单位不推测/换算；"
+            "无效标记/非有限数值不统计；缺失值不当作 0，"
             "其他指标的设备占位值可能影响结果。"
         )
         if self.skipped:

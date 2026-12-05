@@ -124,8 +124,10 @@ def test_bom_hourly_numbers_and_valid_fields_with_zero_source_writes(tmp_path):
     for expected in [
         "心率：有效样本 2；最小/平均/最大 60/70/80 次/分",
         "血氧：有效样本 2；最小/平均/最大 94/96/98 %",
-        "步数上报值之和：300 步",
-        "卡路里上报值之和：30 原始上报单位",
+        "步数最新有效累计读数：200 步",
+        "卡路里最新有效累计读数：20 原始上报单位",
+        "观测期间读数净增量：100 步",
+        "观测期间读数净增量：10 原始上报单位",
         "压力：样本 2；最小/平均/最大 20/30/40",
         "HRV：样本 2；最小/平均/最大 30/40/50",
         "体温：样本 2；最小/平均/最大 36.2/36.5/36.8 ℃",
@@ -134,8 +136,8 @@ def test_bom_hourly_numbers_and_valid_fields_with_zero_source_writes(tmp_path):
         "电量最后值：49 %",
         "08:00:00 ～ 2026-12-04T10:00:00",
         "received_local=2026-12-04T10:00:00+08:00",
-        "未去重",
-        "重复计数",
+        "不逐条相加",
+        "假定计数连续",
     ]:
         assert expected in text
     assert "SYNTHETIC" not in text and str(tmp_path) not in text
@@ -166,7 +168,7 @@ def test_json_true_only_and_nonfinite_values_never_aggregate(tmp_path):
     )
     text = health_summary(tmp_path, DAY)
     assert "心率：无可统计样本" in text and "血氧：无可统计样本" in text
-    assert "步数上报值之和：0 步（1 条）" in text
+    assert "步数最新有效累计读数：0 步" in text and "有效上报 1 条" in text
     assert "NaN" not in text and "inf" not in text and "999" not in text and "已跳过" in text
 
 
@@ -186,8 +188,8 @@ def test_multiuser_requires_selection_and_explicit_user_is_isolated(tmp_path):
     make_csv(tmp_path, [dict(step=10)], uid="u1")
     make_csv(tmp_path, [dict(step=999)], uid="u2")
     text = health_summary(tmp_path, DAY)
-    assert "存在多个用户" in text and "u1、u2" in text and "上报值之和" not in text
-    assert "步数上报值之和：10 步" in health_summary(tmp_path, DAY, "u1")
+    assert "存在多个用户" in text and "u1、u2" in text and "最新有效累计读数" not in text
+    assert "步数最新有效累计读数：10 步" in health_summary(tmp_path, DAY, "u1")
     assert "999" not in health_summary(tmp_path, DAY, "u1")
 
 
