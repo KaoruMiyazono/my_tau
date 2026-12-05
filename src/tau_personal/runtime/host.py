@@ -19,7 +19,7 @@ from tau_coding.paths import TauPaths
 from tau_coding.provider_config import OpenAICompatibleProviderConfig, ProviderSettings
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
-from tau_coding.session_manager import SessionManager
+from tau_coding.session_manager import SessionManager, validate_session_id
 from tau_coding.session_preparation import prepare_coding_session
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -29,6 +29,7 @@ from tau_personal.runtime.diagnostics import (
     model_diagnostic,
 )
 from tau_personal.runtime.progress import Progress, native_progress
+from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
 
 Operation = Literal["prompt", "compact", "new", "resume"]
 
@@ -84,6 +85,7 @@ class CodingSessionHost:
         self.session: CodingSession
         self._lock = asyncio.Lock()
         self._closed = False
+        self.preview_warnings = 0
 
     @classmethod
     async def open(
@@ -122,8 +124,16 @@ class CodingSessionHost:
             or not record.path.resolve().is_relative_to(self.paths.sessions_dir.resolve())
         ):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET))
-        elif not record.path.is_file():
-            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.MISSING_SESSION))
+        else:
+            try:
+                validate_session_id(record.id)
+            except ValueError:
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET)) from None
+            expected = self.paths.project_session_dir(settings.cwd) / f"{record.id}.jsonl"
+            if record.path.is_symlink() or record.path.resolve() != expected.resolve():
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET))
+            if not record.path.is_file():
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.MISSING_SESSION))
         metadata = OpenAICompatibleProviderConfig(
             name="personal",
             models=(settings.model,),
@@ -177,10 +187,23 @@ class CodingSessionHost:
                 await session.set_session_name("Telegram")
             session.extension_runtime.set_ui_bridge(NullUiBridge())
             await session.emit_pending_session_start()
+            await self._refresh_preview(session)
         except BaseException:
             await session.aclose()
             raise
         return session
+
+    async def _refresh_preview(self, session: CodingSession) -> None:
+        try:
+            title = session.session_title
+            if title not in {None, "Telegram"} and not (title or "").startswith(PREVIEW_PREFIX):
+                return
+            preview = local_preview_title(session.state)
+            if preview is not None and preview != title:
+                await session.set_session_name(preview)
+        except Exception:
+            # Native title/index metadata is auxiliary; do not fail or retry a completed task.
+            self.preview_warnings += 1
 
     async def execute(
         self,
@@ -246,6 +269,7 @@ class CodingSessionHost:
                         event.message, AssistantMessage
                     ):
                         last = event.message
+            await self._refresh_preview(self.session)
             if last is None:
                 return RunResult(True, "请求已由原生输入流程处理；无最终文本回复。")
             if last.stop_reason != "stop":
@@ -273,7 +297,8 @@ class CodingSessionHost:
             f"缓存读 {stats.cached_input_tokens} / 写 {stats.cache_write_tokens}。"
             "原生数值不区分所有未上报/零值，不是完整账单。\n"
             f"Skills {len(session.skills)}；扩展 {len(session.extension_names)}；"
-            f"资源诊断 {len(session.resource_diagnostics)}。"
+            f"资源诊断 {len(session.resource_diagnostics)}；"
+            f"本地概览更新警告 {self.preview_warnings}。"
         )
 
     async def aclose(self) -> None:

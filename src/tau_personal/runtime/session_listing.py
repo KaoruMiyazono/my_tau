@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from tau_coding.session_manager import SessionManager
 from tau_personal.runtime.host import HostSettings
+from tau_personal.runtime.session_preview import display_preview
 
 SESSIONS_PER_PAGE = 10
 
@@ -57,7 +58,10 @@ def list_sessions_text(
     for record, archived in records[start : start + SESSIONS_PER_PAGE]:
         identifier = f"#{numbers[record.id]}"
         flags = ("当前，" if record.id == current_id else "") + ("归档" if archived else "已索引")
-        result.append(f"{identifier} [{flags}]\n   {_date(record.updated_at)}")
+        result.append(
+            f"{identifier} [{flags}]\n   {display_preview(record.title)}"
+            f"\n   {_date(record.updated_at)}"
+        )
     if page > 1:
         result.append(f"上一页：/session {page - 1}")
     if page < pages:

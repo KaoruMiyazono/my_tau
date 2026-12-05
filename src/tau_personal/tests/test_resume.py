@@ -235,6 +235,25 @@ async def test_route_commit_failure_stops_owner_without_replaying_resume(tmp_pat
 
 
 @pytest.mark.anyio
+async def test_index_cannot_redirect_a_number_to_another_native_transcript(tmp_path):
+    provider = FakeProvider([[done("first")], [done("second")]])
+    app, peer = await opened(tmp_path, provider)
+    try:
+        first, second = await two_sessions(app)
+        manager = app.worker.host.manager
+        one, two = manager.get_session(first), manager.get_session(second)
+        manager.index_session(replace(one, path=two.path))
+        await app.handle(update(4, "/resume 1"))
+        await idle(app)
+        assert app.worker.host.session.session_id == second and not app.worker.failed
+        assert app.worker.last_diagnostic.reason == Reason.SESSION_TARGET
+        assert len(provider.calls) == 2
+    finally:
+        await app.aclose()
+        await peer.client.aclose()
+
+
+@pytest.mark.anyio
 async def test_indexed_foreign_path_is_not_opened_by_resume(tmp_path):
     config = settings(tmp_path)
     manager = SessionManager(config.tau_paths)
