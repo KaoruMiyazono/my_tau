@@ -19,6 +19,7 @@ class CollectorSettings:
             raise ValueError("Unsupported collector operation")
         return (
             sys.executable,
+            "-B",  # Do not create __pycache__ in the external collector project.
             str(self.entrypoint.resolve()),
             operation,
             "--config",

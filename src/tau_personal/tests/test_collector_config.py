@@ -41,6 +41,7 @@ def test_config_and_offline_check_never_open_external_settings_or_run_child(tmp_
     args = config.collector.argv("run")
     assert args == (
         sys.executable,
+        "-B",
         str(tmp_path / "fake_collector.py"),
         "run",
         "--config",
