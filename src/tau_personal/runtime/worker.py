@@ -1,4 +1,4 @@
-"""A bounded channel request owner, delegating every agent operation to the host."""
+"""Bounded request owner in exactly one mode: native Agent or local read-only queries."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import cast
 
 from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime.diagnostics import (
@@ -15,14 +16,19 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
+from tau_personal.runtime.direct_queries import QueryOperation
 from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
 from tau_personal.runtime.progress import MAX_PROGRESS_NOTICES, Progress, ProgressKind
+
+JobOperation = Operation | QueryOperation
+_AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
+_QUERY_OPERATIONS = frozenset({"watch", "health"})
 
 
 @dataclass(frozen=True, slots=True)
 class Job:
     message_id: int
-    kind: Operation
+    kind: JobOperation
     text: str
 
 
@@ -30,11 +36,12 @@ class Worker:
     def __init__(
         self,
         store: ChannelStore,
-        factory: Callable[[], Awaitable[CodingSessionHost]],
+        factory: Callable[[], Awaitable[CodingSessionHost]] | None,
         *,
         capacity: int = 8,
         timeout: float = 180,
         resume_factory: Callable[[str], Awaitable[CodingSessionHost]] | None = None,
+        query: Callable[[QueryOperation, str], Awaitable[RunResult]] | None = None,
     ) -> None:
         if (
             type(capacity) is not int
@@ -44,13 +51,16 @@ class Worker:
             or timeout <= 0
         ):
             raise ValueError("Worker requires a positive finite timeout and bounded capacity")
+        if (factory is None) == (query is None):
+            raise ValueError("Worker requires exactly one agent factory or query executor")
         self.store, self.factory = store, factory
+        self.query = query
         self.resume_factory = resume_factory
         self.queue: asyncio.Queue[Job] = asyncio.Queue(maxsize=capacity)
         self.timeout = timeout
         self.host: CodingSessionHost | None = None
         self.active: asyncio.Task[RunResult] | None = None
-        self.active_kind: Operation | None = None
+        self.active_kind: JobOperation | None = None
         self.runner: asyncio.Task[None] | None = None
         self.closing = False
         self.failed = False
@@ -63,12 +73,19 @@ class Worker:
     def start(self) -> None:
         if self.runner is not None or self.closing:
             raise RuntimeError("Worker may only be started once")
-        self.runner = asyncio.create_task(self._run(), name="personal-coding-owner")
+        self.runner = asyncio.create_task(
+            self._run(),
+            name="personal-query-owner" if self.query is not None else "personal-coding-owner",
+        )
 
-    def submit(self, mid: int, kind: Operation, text: str) -> None:
+    def submit(self, mid: int, kind: JobOperation, text: str) -> None:
         if self.closing or self.failed or self.runner is None or self.runner.done():
             raise RuntimeError("Worker unavailable")
         if self.store.claim(mid, kind, text) != "new":
+            return
+        allowed = _QUERY_OPERATIONS if self.query is not None else _AGENT_OPERATIONS
+        if kind not in allowed:
+            self.store.finish(mid, "rejected", "此请求不属于当前执行队列；未执行。")
             return
         if self.queue.full():
             self.store.finish(mid, "rejected", "等待队列已满；本次未执行。")
@@ -83,7 +100,11 @@ class Worker:
             return
         self.store.queue(
             f"{mid}:ack",
-            "已接收，等待执行。"
+            (
+                "已接收，等待本地只读查询；本条请求不调用模型。"
+                if self.query is not None
+                else "已接收，等待执行。"
+            )
             + ("摘要可能产生模型用量，即使最终未发布。" if kind == "compact" else ""),
         )
         self.queue.put_nowait(Job(mid, kind, text))
@@ -97,7 +118,11 @@ class Worker:
             self.active.cancel()
             reply = "已请求取消当前操作；等待队列不清空，仍需等待清理完成。"
         else:
-            reply = "当前没有正在执行的操作。"
+            reply = (
+                "当前没有正在执行的本地查询。"
+                if self.query is not None
+                else "当前没有正在执行的 Agent 操作；本地直查与后台采集不受 /cancel 影响。"
+            )
         self.store.finish(mid, "succeeded", reply)
 
     def _report(self, job: Job, progress: Progress) -> None:
@@ -126,6 +151,9 @@ class Worker:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
 
     async def _execute(self, job: Job) -> RunResult:
+        if self.query is not None:
+            return await self.query(cast(QueryOperation, job.kind), job.text)
+        assert self.factory is not None
         self._report(job, Progress(ProgressKind.STARTED))
         target = self.store.native_session(int(job.text)) if job.kind == "resume" else None
         if job.kind == "resume" and target is None:
@@ -156,7 +184,7 @@ class Worker:
             self._report(job, Progress(ProgressKind.COMPACTION))
         try:
             result = await self.host.execute(
-                job.kind,
+                cast(Operation, job.kind),
                 target if target is not None else job.text,
                 on_progress=lambda event: self._report(job, event),
             )
@@ -201,18 +229,38 @@ class Worker:
                         await self._drain_active()
                         status, reply = (
                             "timeout",
-                            "操作超时；已等待本地清理。外部效果/用量可能已发生。",
+                            "本地查询超时；已等待读取清理，未调用模型，未自动重查。"
+                            if self.query is not None
+                            else "操作超时；已等待本地清理。外部效果/用量可能已发生。",
                         )
-                        self.last_diagnostic = Diagnostic(Stage.REQUEST, Reason.TIMEOUT)
+                        self.last_diagnostic = Diagnostic(
+                            Stage.REQUEST,
+                            Reason.QUERY_TIMEOUT if self.query is not None else Reason.TIMEOUT,
+                        )
                     elif self.active.cancelled():
-                        status, reply = "cancelled", "操作已取消；这不表示工具未执行或模型未计费。"
-                        self.last_diagnostic = Diagnostic(Stage.REQUEST, Reason.CANCELLED)
+                        status, reply = (
+                            "cancelled",
+                            (
+                                "本地查询已取消；已开始的只读读取可能已执行，未调用模型。"
+                                if self.query is not None
+                                else "操作已取消；这不表示工具未执行或模型未计费。"
+                            ),
+                        )
+                        self.last_diagnostic = Diagnostic(
+                            Stage.REQUEST,
+                            Reason.QUERY_CANCELLED if self.query is not None else Reason.CANCELLED,
+                        )
                     else:
                         try:
                             result = self.active.result()
                         except Exception as error:
                             diagnostic = exception_diagnostic(
-                                error, Stage.COMPACTION if job.kind == "compact" else Stage.SESSION
+                                error,
+                                Stage.REQUEST
+                                if self.query is not None
+                                else Stage.COMPACTION
+                                if job.kind == "compact"
+                                else Stage.SESSION,
                             )
                             self.last_diagnostic, self.last_diagnostic_message = (
                                 diagnostic,
@@ -221,7 +269,11 @@ class Worker:
                             self.store.finish(
                                 job.message_id,
                                 "failed",
-                                "原生会话操作失败；已停止继续执行，未自动重试。\n"
+                                (
+                                    "本地查询失败；已停止继续执行，未自动重查。\n"
+                                    if self.query is not None
+                                    else "原生会话操作失败；已停止继续执行，未自动重试。\n"
+                                )
                                 + diagnostic.status_text(),
                             )
                             raise SafeFailure(diagnostic) from None
@@ -257,8 +309,11 @@ class Worker:
 
     def status_text(self) -> str:
         state = "故障/关闭" if self.failed or self.closing else self.active_kind or "就绪"
-        text = f"Agent {state}；等待 {self.queue.qsize()} 条。"
-        text += "\n" + self.host.status_text() if self.host else "尚未打开 CodingSession。"
+        if self.query is not None:
+            text = f"本地直查 {state}；等待 {self.queue.qsize()} 条；不调用模型。"
+        else:
+            text = f"Agent {state}；等待 {self.queue.qsize()} 条。"
+            text += "\n" + self.host.status_text() if self.host else "尚未打开 CodingSession。"
         if self.latest_progress is not None:
             text += "\n最近确认阶段：" + self.latest_progress.status_text()
         if self.last_diagnostic is not None:

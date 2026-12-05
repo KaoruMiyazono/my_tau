@@ -19,16 +19,26 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
-from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation
+from tau_personal.runtime.direct_queries import (
+    HEALTH_USAGE,
+    WATCH_USAGE,
+    QueryOperation,
+    execute_query,
+    health_arguments,
+)
+from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
 from tau_personal.runtime.session_listing import list_sessions_text
 from tau_personal.runtime.worker import Worker
 
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
+    "/watch：本地直查采集状态，不调用模型。\n"
+    "/health YYYY-MM-DD [用户编号]：本地直查健康摘要，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
-    "new/compact/resume 与普通请求共用队列；cancel 只取消当前任务，不清空队列。\n"
+    "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列/不停采集。\n"
+    "watch/health 使用独立只读队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
 
@@ -54,6 +64,7 @@ class Application:
         self.username = ""
         self.store: ChannelStore | None = None
         self.worker: Worker | None = None
+        self.query_worker: Worker | None = None
         self.sender: asyncio.Task[None] | None = None
         self.poller: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
@@ -93,13 +104,20 @@ class Application:
             self.store.recover()
             self.worker = Worker(self.store, self.factory, resume_factory=self.resume_factory)
             self.worker.start()
+            self.query_worker = Worker(self.store, None, query=self._query)
+            self.query_worker.start()
             self.sender = asyncio.create_task(self._send_loop(), name="personal-telegram-sender")
         except BaseException as error:
-            self.store.aclose()
-            self.store = None
+            try:
+                await self.aclose()
+            finally:
+                self.store = None
             if isinstance(error, Exception):
                 raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
             raise
+
+    async def _query(self, kind: QueryOperation, text: str) -> RunResult:
+        return await execute_query(self.settings.watch_data_root, kind, text)
 
     def _authorized(self, message: dict[str, Any]) -> bool:
         sender, chat = message.get("from"), message.get("chat")
@@ -119,7 +137,7 @@ class Application:
         )
 
     async def handle(self, update: dict[str, Any]) -> None:
-        assert self.store is not None and self.worker is not None
+        assert self.store is not None and self.worker is not None and self.query_worker is not None
         uid = update.get("update_id")
         if type(uid) is not int or uid < 0:
             return
@@ -140,7 +158,11 @@ class Application:
                 self.store.advance(uid)
                 return
             kind = base[1:].casefold()
-            if kind == "session" and (
+            if kind == "watch" and not args:
+                text = ""
+            elif kind == "health" and args and health_arguments(args[0]) is not None:
+                text = " ".join(args[0].split())
+            elif kind == "session" and (
                 not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
             ):
                 page = int(args[0]) if args else 1
@@ -156,15 +178,21 @@ class Application:
                         if kind == "session"
                         else "用法：/resume 正整数编号；先用 /session 查看。"
                         if kind == "resume"
+                        else WATCH_USAGE
+                        if kind == "watch"
+                        else HEALTH_USAGE
+                        if kind == "health"
                         else "不支持此命令/参数；用 /help 查看。"
                     )
                     self.store.finish(mid, "rejected", reply)
                 self.store.advance(uid)
                 return
         pending, _ = self.store.counts()
-        if kind == "prompt" and pending >= 32:
+        if kind in {"prompt", "watch", "health"} and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
+        elif kind in {"watch", "health"}:
+            self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":
                 try:
@@ -202,6 +230,8 @@ class Application:
         assert self.store is not None and self.worker is not None
         pending, failed = self.store.counts()
         text = self.worker.status_text() + f"\n发送待处理 {pending}；失败或未确认 {failed}。"
+        if self.query_worker is not None:
+            text += "\n" + self.query_worker.status_text()
         if self.worker.host is None:
             text += (
                 f"\n配置窗口 {self.settings.context_window_tokens} tokens；"
@@ -264,10 +294,13 @@ class Application:
                 self.worker is not None
                 and self.worker.runner is not None
                 and self.sender is not None
+                and self.query_worker is not None
+                and self.query_worker.runner is not None
             )
             self.poller = asyncio.create_task(self._poll_loop(), name="personal-telegram-poller")
             done, _ = await asyncio.wait(
-                {self.poller, self.sender, self.worker.runner}, return_when=asyncio.FIRST_COMPLETED
+                {self.poller, self.sender, self.worker.runner, self.query_worker.runner},
+                return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
                 try:
@@ -293,8 +326,13 @@ class Application:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            if self.worker is not None:
-                await self.worker.aclose()
+            workers = [worker for worker in (self.worker, self.query_worker) if worker is not None]
+            results = await asyncio.gather(
+                *(worker.aclose() for worker in workers), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         except Exception as error:
             raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
         finally:

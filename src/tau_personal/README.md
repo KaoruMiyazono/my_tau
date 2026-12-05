@@ -5,10 +5,12 @@
 ## 边界
 
 ```text
-Telegram HTTP / authorization / durable delivery
-  → bounded single-owner request queue
-    → prepare_coding_session → CodingSession
-      → native tools / sessions / context / compaction / extensions
+Telegram HTTP / authorization / durable requests + delivery
+  ├─ Agent queue (1 active + 8 pending)
+  │   → prepare_coding_session → CodingSession
+  │     → native tools / sessions / context / compaction / extensions
+  └─ read-only query queue (1 active + 8 pending)
+      → shared local watch_status / health_summary functions (no LLM)
 ```
 
 所有新增实现、测试、示例和逐步 devnote 都在 `src/tau_personal/`。不改 `tau_ai`、`tau_agent`、`tau_coding`、根 tests、pyproject 或上游文档。用户目录、真实配置/凭证、旧 session 不属于代码迁移。
@@ -67,7 +69,22 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills；若显式配置健康 prompt，会只读校验该 Markdown，不读取采集数据。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
 
-`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/watch`、`/health` 使用独立本地只读队列，也不调用模型；`/cancel` 绕过 FIFO 只取消当前 Agent 操作，不取消直查/不停采集；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+
+## 无模型直接查询
+
+| 指令 | 功能 |
+| --- | --- |
+| `/watch` | 直接读取采集进程心跳/设备状态，区别于 Agent 自身的 `/status` |
+| `/health YYYY-MM-DD [用户编号]` | 直接读取指定用户/本地日期的健康摘要；单用户可省编号，多用户返回编号供继续选择 |
+
+自己的 Bot suffix 同样支持，如 `/watch@your_bot`。用户编号保留前导零，日期必须真实且严格 YYYY-MM-DD，不接受路径/额外参数；坏参数、未配置数据根/无数据/多用户都直接中文返回，**不回落为 Agent 请求**。
+
+授权仍要求本 Bot 的 owner、私聊、非机器人和启动时间过滤。复用同一请求去重/SQLite outbox/纯文本分段投递，但不创建 CodingSession、不改变当前会话/原生用量、不把指令或结果写入 Agent 历史。底层就是两个扩展工具共用的查询函数，不重写一套统计。即使 Agent 正在等待模型，直查仍可处理。
+
+直查独立 1 active + 8 pending，另有共享发送积压阈值；不是任意并发或磁盘存储上限保证。复用 Worker 的超时/故障监督，查询线程无法强杀，超时/关机先等已开始的读取结束，不积累未回收读取后再开下一次。`/cancel` 仍只作用于 Agent 当前任务；查询/排队与后台采集不被它取消。`/status` 同时展示两个队列。重启不恢复执行队列、不自动重查；结果的投递失败/未知不导致重新读文件或调用模型，显式 429 的原有投递重试规则不变。
+
+**无模型只指本条直接命令；结果仍通过 Telegram，并保存在渠道投递记录中，不等于不外传或不留记录。**后续自然语言“解释刚才那个”不会自动看到直查结果，须说明日期/用户编号或提供必要内容，不能默默把直查数据补进 LLM 上下文。Bot 启动仍需现有完整配置，但处理这些命令不验证/请求模型服务。本轮不改真实配置或重启服务。
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
@@ -81,7 +98,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 `health_summary(date="YYYY-MM-DD", user_id=可选)` 只扫描该用户/本地日期的 00–23 小时 CSV；单用户自动选择，多用户先列编号追问。BOM、无效标记、非有限数值和追加残缺行均有处理，跳过损坏记录会明示。心率/血氧是有效样本统计；步数/卡路里按累计读数处理，显示按接收时间选取的最新有效读数与时间，不逐条求和、不用最大值替代最新值。只有至少两个有效时刻、未观察到回退/冲突时才给首末观测读数差（假定计数连续），不是完整小时或真实日总量；单点/回退/冲突/混合有无时区时明确不给增量。采样缺口仍可能隐藏重置，未核实的累计周期不推测，单位标为原始上报单位。其他指标的 0 等设备占位值可能影响统计，不自动猜测缺测含义。
 
-每次扫描最多读取 64 MiB / 200000 条记录，超过则拒绝给出全日汇总，不伪装成完整统计；正常读取也不是跨小时文件的冻结一致性快照。摘要不包含 MAC、verification、topic 或原始行。健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；不能承诺“健康数据不外传”。
+每次扫描最多读取 64 MiB / 200000 条记录，超过则拒绝给出全日汇总，不伪装成完整统计；正常读取也不是跨小时文件的冻结一致性快照。摘要不包含 MAC、verification、topic 或原始行。经 Agent 工具查询的健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；直接 /watch、/health 不调用模型/不进入原生会话，但 Telegram 和渠道记录仍会保存结果，不能承诺“健康数据不外传”。
 
 人格文件是 `prompts/health_agent.md`。host 只读加载显式 Markdown 正文，传给真实公共 `CodingSessionConfig.custom_system_prompt`（不是不存在的路径参数）；custom 替换默认编码主段，原生日期/cwd/显式项目上下文仍可能追加。文件须为非空 UTF-8 Markdown、至多 64 KiB，且不能位于采集数据根内；错误只显示安全字段诊断。重启/新建或切换不同会话时重新读取，当前会话不热更新。
 
@@ -179,6 +196,10 @@ S12 的编号/恢复实现与故障验证见 [记录](dev-notes/012-short-sessio
 用 `/resume 2` 即可排队恢复 #2。预览取自已加载原生状态的活动分支中首个具体需求；Skill 请求只取附加任务，不抄整份 Skill。它不是完整会话语义总结，也不证明任务完成；不会增加命名/摘要模型调用。
 
 复用 public native path_to_entry 与 set_session_name，把预览存原生标题元数据；已显式命名的标题保留。新/继续使用的会话自动补；旧的空白概览在恢复后补，不在列表时批量读 transcript。标题更新失败是辅助元数据警告，不将已完成业务重跑。常见凭证、URL/绝对路径、长标识和控制字符做隐藏/限长，但这不是全局 DLP。
+
+## 直接查询指令验证
+
+离线验证与取消/投递/隐私边界见 [记录](dev-notes/026-direct-watch-health-commands.md)。该功能不新增模型工具权限、不改采集生命周期，服务保持关闭，待用户另行要求启动。
 
 ## 累计读数口径修正
 

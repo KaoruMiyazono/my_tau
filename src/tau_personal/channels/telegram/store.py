@@ -156,7 +156,7 @@ class ChannelStore:
 
     def recover(self) -> None:
         unfinished = self.db.execute(
-            "SELECT id,status FROM requests WHERE status IN ('accepted','running')"
+            "SELECT id,status,kind FROM requests WHERE status IN ('accepted','running')"
         ).fetchall()
         statements: list[tuple[str, tuple[object, ...]]] = [
             (
@@ -171,13 +171,17 @@ class ChannelStore:
                 (),
             ),
         ]
-        for mid, status in unfinished:
+        for mid, status, kind in unfinished:
             recovered = "not_run" if status == "accepted" else "interrupted"
             statements.append(("UPDATE requests SET status=? WHERE id=?", (recovered, mid)))
             statements.extend(
                 self._delivery_statements(
                     f"{mid}:final",
-                    "重启恢复：请求未运行或执行结果未确认；未自动重新运行模型/工具。",
+                    (
+                        "重启恢复：本地查询未运行或结果未确认；未自动重新读取，未调用模型。"
+                        if kind in {"watch", "health"}
+                        else "重启恢复：请求未运行或执行结果未确认；未自动重新运行模型/工具。"
+                    ),
                 )
             )
         self._transaction(statements)
