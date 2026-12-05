@@ -5,8 +5,8 @@ import httpx
 import pytest
 
 from tau_ai import FakeProvider
-from tau_personal.app import Application
-from tau_personal.telegram import TelegramClient
+from tau_personal.channels.telegram.app import Application
+from tau_personal.channels.telegram.client import TelegramClient
 from tau_personal.tests.test_host import done, settings
 
 

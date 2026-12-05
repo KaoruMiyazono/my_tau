@@ -3,8 +3,8 @@ import json
 import httpx
 import pytest
 
-from tau_personal.channel_store import ChannelStore
-from tau_personal.telegram import TelegramClient, TelegramError, chunks
+from tau_personal.channels.telegram.client import TelegramClient, TelegramError, chunks
+from tau_personal.channels.telegram.store import ChannelStore
 
 
 def store(tmp_path):

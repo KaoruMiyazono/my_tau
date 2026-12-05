@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from tau_personal.telegram import chunks
+from tau_personal.channels.telegram.client import chunks
 
 
 @dataclass(frozen=True, slots=True)

@@ -13,6 +13,21 @@ Telegram HTTP / authorization / durable delivery
 
 所有新增实现、测试、示例和逐步 devnote 都在 `src/tau_personal/`。不改 `tau_ai`、`tau_agent`、`tau_coding`、根 tests、pyproject 或上游文档。用户目录、真实配置/凭证、旧 session 不属于代码迁移。
 
+## 目录
+
+```text
+src/tau_personal/
+  __init__.py / __main__.py  # SDK 导出与稳定模块入口
+  application/              # CLI、显式配置、启动资源
+  runtime/                  # native host、单 owner Worker、运行状态
+  channels/telegram/        # 授权、HTTP、SQLite 渠道投递
+  examples/                 # 公开配置示例
+  tests/                    # 全部新增离线测试
+  dev-notes/                # 每个切片的计划、决策与验证
+```
+
+`CodingSessionHost` 等包级导出和 `python -m tau_personal` 保持不变；原来平铺的内部模块路径已调整，不保留一堆根目录兼容壳。私有配置和运行数据无需搬动，日志/schema 不因目录整理变化。历史 S1–S6 笔记中的平铺文件名以 [S7](dev-notes/007-package-layout.md) 为迁移对照。
+
 ## 分步计划
 
 1. **S1**：固定边界、启动/测试方式及验收清单。
@@ -40,7 +55,7 @@ TZ=UTC uv run pytest
 
 ```bash
 # 将此私有文件加入本地 .git/info/exclude；本工作区已设置，其他 clone 需自行设置。
-cp -n src/tau_personal/config.example.toml tau-personal-coding.toml
+cp -n src/tau_personal/examples/config.toml tau-personal-coding.toml
 chmod 600 tau-personal-coding.toml
 # 在本机填写新文件，不覆盖旧 tau-personal.toml，不复用旧 data_dir。
 PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --check-config

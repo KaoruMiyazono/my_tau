@@ -2,8 +2,8 @@ import os
 
 import pytest
 
-from tau_personal.__main__ import main, process_lock
-from tau_personal.config import ConfigError, load_config
+from tau_personal.application.cli import main, process_lock
+from tau_personal.application.config import ConfigError, load_config
 
 
 def config_file(tmp_path):

@@ -7,8 +7,8 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from tau_personal.channel_store import ChannelStore
-from tau_personal.host import CodingSessionHost, Operation, RunResult
+from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
 
 
 @dataclass(frozen=True, slots=True)

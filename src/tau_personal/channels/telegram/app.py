@@ -8,10 +8,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from tau_agent.provider import ModelProvider
-from tau_personal.channel_store import ChannelStore
-from tau_personal.host import CodingSessionHost, HostSettings, Operation
-from tau_personal.telegram import TelegramClient, TelegramError
-from tau_personal.worker import Worker
+from tau_personal.channels.telegram.client import TelegramClient, TelegramError
+from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation
+from tau_personal.runtime.worker import Worker
 
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"

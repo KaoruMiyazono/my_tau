@@ -11,13 +11,13 @@ from tau_agent.session import CompactionEntry, MessageEntry
 from tau_ai import FakeProvider
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.openai_compatible import OpenAICompatibleProvider
-from tau_personal.app import Application
-from tau_personal.channel_store import ChannelStore
-from tau_personal.host import CodingSessionHost
-from tau_personal.telegram import TelegramClient, TelegramError
+from tau_personal.channels.telegram.app import Application
+from tau_personal.channels.telegram.client import TelegramClient, TelegramError
+from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.host import CodingSessionHost
+from tau_personal.runtime.worker import Worker
 from tau_personal.tests.test_frontend import Peer, idle, opened, update
 from tau_personal.tests.test_host import done, settings
-from tau_personal.worker import Worker
 
 
 class ModelGateway:
