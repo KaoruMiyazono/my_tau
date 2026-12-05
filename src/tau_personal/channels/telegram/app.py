@@ -23,6 +23,7 @@ from tau_personal.runtime.worker import Worker
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
+    "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
     "new/compact 与普通请求共用队列；cancel 只取消当前任务，不清空队列。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
@@ -127,7 +128,10 @@ class Application:
                 self.store.advance(uid)
                 return
             kind = base[1:].casefold()
-            if args or kind not in {"start", "help", "status", "cancel", "new", "compact"}:
+            if kind == "skill:development-workflow" and args and args[0].strip():
+                kind = "prompt"
+                text = "/skill:development-workflow " + args[0].strip()
+            elif args or kind not in {"start", "help", "status", "cancel", "new", "compact"}:
                 if self.store.claim(mid, "unsupported", text) == "new":
                     self.store.finish(mid, "rejected", "不支持此命令/参数；用 /help 查看。")
                 self.store.advance(uid)

@@ -22,6 +22,7 @@ src/tau_personal/
   runtime/                  # native host、单 owner Worker、运行状态
   channels/telegram/        # 授权、HTTP、SQLite 渠道投递
   examples/                 # 公开配置示例
+  resources/skills/         # 标准原生 SKILL.md
   tests/                    # 全部新增离线测试
   dev-notes/                # 每个切片的计划、决策与验证
 ```
@@ -67,6 +68,19 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 `/help`、`/status` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
+
+## 开发工作流 Skill
+
+仓库资源：`resources/skills/development-workflow/SKILL.md`，使用 Tau 原生发现、索引和 prompt 展开，不创建额外 Agent 或工作流引擎。
+
+```bash
+# 离线安装到配置 data_dir/tau/skills；不覆盖已有不同内容，不连接服务。
+PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --install-development-skill
+```
+
+然后自行将私有配置 `[resources] skills_enabled = true` 并重启。安装器不替你改配置；与本轮开发一样不自动重启/迁移真实资源。同名内容相同则不写，不同则拒绝，需用户自行审查后处理。开启 Skills 不等于开启项目信任或 Extensions，原来的隔离资源根不变。
+
+Telegram 用法：`/skill:development-workflow 任务描述`（也支持自己的 Bot suffix）。请求仍走原 FIFO/取消/去重，实际展开由 `CodingSession.expand_prompt_text` 完成；未启用/安装时预期拒绝且不调用生成模型，之后普通请求可继续。工作流只是指引，不是测试证明、工具权限或 Git push/部署授权。
 
 ## 最新验证（S7–S9）
 

@@ -186,6 +186,14 @@ class CodingSessionHost:
                 )
             if operation != "prompt" or not text.strip() or len(text) > 16000:
                 raise ValueError("Invalid frontend request")
+            if text.split(maxsplit=1)[0] == "/skill:development-workflow" and not any(
+                skill.name == "development-workflow" for skill in self.session.skills
+            ):
+                return RunResult(
+                    False,
+                    "请先离线安装开发流 Skill，开启 resources.skills_enabled 并重启。",
+                    Diagnostic(Stage.SESSION, Reason.SKILL),
+                )
             last: AssistantMessage | None = None
             # Native prompt is an async generator, annotated upstream as AsyncIterator.
             events = cast(AsyncGenerator[CodingSessionEvent, None], self.session.prompt(text))
@@ -224,7 +232,8 @@ class CodingSessionHost:
             f"原生统计：输入 {stats.input_tokens} / 输出 {stats.output_tokens}；"
             f"缓存读 {stats.cached_input_tokens} / 写 {stats.cache_write_tokens}。"
             "原生数值不区分所有未上报/零值，不是完整账单。\n"
-            f"扩展 {len(session.extension_names)}；资源诊断 {len(session.resource_diagnostics)}。"
+            f"Skills {len(session.skills)}；扩展 {len(session.extension_names)}；"
+            f"资源诊断 {len(session.resource_diagnostics)}。"
         )
 
     async def aclose(self) -> None:

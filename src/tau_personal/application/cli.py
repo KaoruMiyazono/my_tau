@@ -13,6 +13,7 @@ from pathlib import Path
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.openai_compatible import OpenAICompatibleProvider
 from tau_personal.application.config import Config, ConfigError, load_config
+from tau_personal.application.resources import install_development_skill
 from tau_personal.channels.telegram.app import Application
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
 from tau_personal.runtime.diagnostics import (
@@ -79,7 +80,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--config", type=Path, required=True, help="Explicit private TOML; no ambient merge"
     )
-    parser.add_argument("--check-config", action="store_true", help="Offline validation only")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check-config", action="store_true", help="Offline validation only")
+    action.add_argument(
+        "--install-development-skill",
+        action="store_true",
+        help="Install bundled native skill offline, without overwriting local changes",
+    )
     parser.add_argument(
         "--allow-host-tools", action="store_true", help="Accept non-sandboxed host tools"
     )
@@ -89,6 +96,11 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         if args.check_config:
             print("配置结构有效（离线）；未验证凭证/服务，未启动 Agent。")
+            return 0
+        if args.install_development_skill:
+            changed = install_development_skill(config.host)
+            print("开发流 Skill 已安装。" if changed else "开发流 Skill 内容相同，未重复写入。")
+            print("启用 resources.skills_enabled=true 后重启；未连接模型或 Telegram。")
             return 0
         if not args.allow_host_tools:
             print("未启动：需显式 --allow-host-tools；cwd/trust 不是 OS 沙箱。", file=sys.stderr)
