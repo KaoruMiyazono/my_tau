@@ -53,7 +53,7 @@ async def test_failed_preflight_is_bounded_sanitized_and_never_launches_run(
 ):
     settings, trace = fake_collector(tmp_path, check_mode=mode, reply=reply)
     service = ManagedCollector(
-        settings, check_timeout=0.2, startup_observation=0.01, shutdown_grace=1
+        settings, check_timeout=1, startup_observation=0.01, shutdown_grace=1
     )
     with pytest.raises(SafeFailure) as caught:
         await service.start()
@@ -65,10 +65,12 @@ async def test_failed_preflight_is_bounded_sanitized_and_never_launches_run(
 
 @pytest.mark.anyio
 async def test_unexpected_exit_is_not_automatically_restarted(tmp_path):
-    settings, trace = fake_collector(tmp_path, run_seconds=0.15)
+    settings, trace = fake_collector(tmp_path)
     service = owner(settings)
     try:
         await service.start()
+        await until(lambda: (trace / "run_ready").exists())
+        (trace / "exit_requested").touch()
         with pytest.raises(SafeFailure) as caught:
             await service.wait()
         assert caught.value.diagnostic.reason == Reason.COLLECTION_EXIT

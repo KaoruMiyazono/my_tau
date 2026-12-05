@@ -65,7 +65,7 @@ class Reason(StrEnum):
     COLLECTION_ROOT = "采集输出根与健康查询根不一致，未启动采集"
     COLLECTION_RAW = "当前仅允许健康结果采集，原始信号开关必须全部关闭"
     COLLECTION_EXIT = "采集子进程意外退出，停止应用且未自动重启"
-    COLLECTION_PENDING = "采集管理尚未装配，未静默降级启动"
+    COLLECTION_CONFIG = "未启用明确的 collector 配置，不能按采集模式启动"
 
 
 CONFIG_FIELDS = frozenset(

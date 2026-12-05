@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import signal
 import sys
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, suppress
 from pathlib import Path
 
 from tau_ai.env import OpenAICompatibleConfig
@@ -16,6 +17,8 @@ from tau_personal.application.config import Config, ConfigError, load_config
 from tau_personal.application.resources import install_development_skill
 from tau_personal.channels.telegram.app import Application
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
+from tau_personal.runtime.collection_service import run_with_collection
+from tau_personal.runtime.collector import ManagedCollector
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -50,7 +53,22 @@ async def _close_resource(close: Callable[[], Awaitable[None]]) -> None:
         raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
 
 
-async def serve(config: Config) -> None:
+def _collection_permission(config: Config, allowed: bool) -> None:
+    if config.collector is not None and not allowed:
+        raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.COLLECTION_PERMISSION))
+    if config.collector is None and allowed:
+        raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.COLLECTION_CONFIG))
+    if config.collector is not None and (
+        config.host.watch_data_root is None
+        or config.host.watch_data_root.resolve() != config.collector.data_root.resolve()
+    ):
+        raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.COLLECTION_ROOT))
+    if config.collector is not None and os.name != "posix":
+        raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.PLATFORM))
+
+
+async def serve(config: Config, *, allow_collection: bool = False) -> None:
+    _collection_permission(config, allow_collection)
     try:
         async with AsyncExitStack() as resources:
             peer = TelegramClient(config.token)
@@ -66,13 +84,38 @@ async def serve(config: Config) -> None:
                 )
             )
             resources.push_async_callback(_close_resource, provider.aclose)
-            await Application(
+            app = Application(
                 config.host, provider, peer, user_id=config.user_id, chat_id=config.chat_id
-            ).run()
+            )
+            if config.collector is None:
+                await app.run()
+            else:
+                await run_with_collection(ManagedCollector(config.collector), app.run)
     except (SafeFailure, TelegramError):
         raise
     except Exception as error:
         raise SafeFailure(exception_diagnostic(error, Stage.INITIALIZE)) from None
+
+
+async def _serve_cli(config: Config, allowed: bool) -> None:
+    if config.collector is None:
+        await serve(config)
+        return
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    installed = []
+    try:
+        for sig in previous:
+            loop.add_signal_handler(sig, task.cancel)
+            installed.append(sig)
+        with suppress(asyncio.CancelledError):
+            await serve(config, allow_collection=allowed)
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+            signal.signal(sig, previous[sig])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,6 +133,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allow-host-tools", action="store_true", help="Accept non-sandboxed host tools"
     )
+    parser.add_argument(
+        "--allow-collection",
+        action="store_true",
+        help="Allow trusted collector subprocess to read its accounts and collect health data",
+    )
     args = parser.parse_args(argv)
     phase = Stage.CONFIG
     try:
@@ -102,8 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             print("开发流 Skill 已安装。" if changed else "开发流 Skill 内容相同，未重复写入。")
             print("启用 resources.skills_enabled=true 后重启；未连接模型或 Telegram。")
             return 0
-        if config.collector is not None:
-            raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.COLLECTION_PENDING))
+        _collection_permission(config, args.allow_collection)
         if not args.allow_host_tools:
             print("未启动：需显式 --allow-host-tools；cwd/trust 不是 OS 沙箱。", file=sys.stderr)
             return 2
@@ -111,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         old_umask = os.umask(0o077)
         try:
             with process_lock(config.host.data_dir):
-                asyncio.run(serve(config))
+                asyncio.run(_serve_cli(config, args.allow_collection))
         finally:
             os.umask(old_umask)
         return 0

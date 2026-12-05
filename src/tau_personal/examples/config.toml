@@ -21,14 +21,16 @@ data_dir = "~/.tau-personal-coding"
 # 可选健康模式：任一字段启用后仅开放 watch_status / health_summary，不再提供编码工具。
 # watch_data_root = "/path/to/watch-output"
 # system_prompt_file = "src/tau_personal/prompts/health_agent.md"
-# 不会改采集器；数据根不能包含上面的 data_dir。扩展仅显式加载，不暗开资源目录。
+# 查询工具只读；启用下方采集服务后，由采集子进程写根目录。与 data_dir 必须互不包含。
+# 扩展仅显式加载，不暗开资源目录。
 
-# 采集管理显式 opt-in；开发中的中间版本拒绝启用，不会静默回落为只读。
+# 实时采集显式 opt-in，还必须在启动命令加 --allow-collection。
 [collector]
 enabled = false
 # entrypoint = "/path/to/collector/app.py"
 # config_file = "/path/to/dedicated/settings.json"
 # 必须由操作者准备 output_directory 与 watch_data_root 一致的专用配置；不自动改采集器。
+# raw_enabled 必须全部 false；需要合法授权的账号/名单。普通 --check-config 不执行外部预检。
 
 [resources]
 # CodingSession 的资源/扩展机制，不是沙箱。受信扩展可以执行宿主代码。

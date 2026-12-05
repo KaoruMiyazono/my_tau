@@ -53,6 +53,7 @@ started=time.monotonic();i=0
 with path.open('w',encoding='utf-8-sig',newline='') as f:
     writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
     while not stopping:
+        if (trace/'exit_requested').exists():break
         if cfg.get('run_seconds') is not None and time.monotonic()-started>cfg['run_seconds']:break
         received=datetime(2026,12,4,8)+timedelta(seconds=i)
         row=dict(user_id='u1',received_local=received.isoformat(),
