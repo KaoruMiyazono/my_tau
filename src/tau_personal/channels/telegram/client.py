@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage, status_reason
+
 
 class TelegramError(RuntimeError):
     def __init__(
@@ -16,10 +18,22 @@ class TelegramError(RuntimeError):
         code: int | None = None,
         uncertain: bool = True,
         retry_after: int | None = None,
+        stage: Stage = Stage.DELIVERY,
+        network: bool = False,
     ) -> None:
+        self.stage, self.network = stage, network
         self.status, self.code = status, code
         self.uncertain, self.retry_after = uncertain, retry_after
         super().__init__("Telegram request failed; response details withheld")
+
+    @property
+    def diagnostic(self) -> Diagnostic:
+        status = self.status if type(self.status) is int and 100 <= self.status <= 599 else None
+        code = self.code if type(self.code) is int and 400 <= self.code <= 599 else None
+        reason = Reason.NETWORK if self.network else status_reason(code or status)
+        if (code or status) == 409 and self.stage == Stage.POLLING:
+            reason = Reason.CONFLICT
+        return Diagnostic(self.stage, reason, http_status=status, api_code=code)
 
     @property
     def fatal(self) -> bool:
@@ -35,6 +49,18 @@ class TelegramClient:
         self._owned = client is None
 
     async def call(self, method: str, data: dict[str, object]) -> Any:
+        try:
+            return await self._call(method, data)
+        except TelegramError as error:
+            error.stage = {
+                "getMe": Stage.IDENTITY,
+                "getWebhookInfo": Stage.WEBHOOK,
+                "getUpdates": Stage.POLLING,
+                "sendMessage": Stage.DELIVERY,
+            }[method]
+            raise
+
+    async def _call(self, method: str, data: dict[str, object]) -> Any:
         if method not in {"getMe", "getWebhookInfo", "getUpdates", "sendMessage"}:
             raise ValueError("Unsupported Telegram method")
         try:
@@ -44,8 +70,8 @@ class TelegramClient:
                 follow_redirects=False,
                 timeout=40,
             )
-        except httpx.HTTPError:
-            raise TelegramError() from None
+        except httpx.HTTPError as error:
+            raise TelegramError(network=isinstance(error, httpx.TransportError)) from None
         status = response.status_code
         try:
             body = response.json() if len(response.content) <= 8 * 1024 * 1024 else None
@@ -77,15 +103,15 @@ class TelegramClient:
             or not isinstance(value.get("username"), str)
             or not re.fullmatch(r"[A-Za-z0-9_]{5,32}", value["username"])
         ):
-            raise TelegramError()
+            raise TelegramError(stage=Stage.IDENTITY)
         return value["id"], value["username"]
 
     async def ensure_polling(self) -> None:
         value = await self.call("getWebhookInfo", {})
         if not isinstance(value, dict) or not isinstance(value.get("url"), str):
-            raise TelegramError()
+            raise TelegramError(stage=Stage.WEBHOOK)
         if value["url"]:
-            raise RuntimeError("Existing webhook: refusing to delete or replace it")
+            raise SafeFailure(Diagnostic(Stage.WEBHOOK, Reason.WEBHOOK))
 
     async def updates(self, offset: int) -> list[dict[str, Any]]:
         value = await self.call(
@@ -98,7 +124,7 @@ class TelegramClient:
             },
         )
         if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
-            raise TelegramError()
+            raise TelegramError(stage=Stage.POLLING)
         return value
 
     async def send(self, chat_id: int, text: str) -> None:

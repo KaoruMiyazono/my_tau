@@ -86,6 +86,12 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 逐步记录：[S1](dev-notes/001-scope-and-baseline.md) · [S2](dev-notes/002-native-session-host.md) · [S3](dev-notes/003-telegram-delivery-boundary.md) · [S4](dev-notes/004-frontend-worker-cli.md) · [S5](dev-notes/005-offline-acceptance.md)。
 
+## 安全诊断
+
+启动失败现在只显示固定阶段/原因和可确认的字段名，例如空 Token 会指出 `telegram.token`，不再只说“启动失败”。配置读取/TOML/字段、进程锁、Telegram 身份/webhook、渠道绑定和原生会话/资源关闭分别处理。
+
+模型失败读取原生 `provider_error.details.status_code` 和已知结构化 context 错误码，区分认证/权限/限流/资源不存在/截断等；不解析服务器 body 或错误文本猜原因。当前原生适配器有些网络错误没有保留结构化网络类型，此时仍明确“原因未知”，不会为了好看伪造 HTTP。`/status` 的最近操作/投递诊断标明“本进程”；重启不能恢复的 HTTP 不编造。没有修改 native parser、请求重试或日志 schema。
+
 ## 安全与兼容原则
 
 - 工具、受信 Extension 均有宿主用户权限；cwd、Project Trust、allow-list 都不是沙箱。实际启动须显式 opt-in。

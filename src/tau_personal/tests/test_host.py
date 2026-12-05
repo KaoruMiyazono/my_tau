@@ -182,7 +182,7 @@ async def test_missing_native_transcript_is_not_silently_recreated(tmp_path):
     record = host.manager.get_session(host.session.session_id)
     await host.aclose()
     record.path.unlink()
-    with pytest.raises(RuntimeError, match="missing"):
+    with pytest.raises(RuntimeError, match="缺失"):
         await CodingSessionHost.open(config, provider)
     assert not record.path.exists() and not provider.calls
 

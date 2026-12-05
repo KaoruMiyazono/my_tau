@@ -1,4 +1,4 @@
-"""Explicit TOML only: no ambient credential/settings merge or live discovery."""
+"""Explicit TOML with field-level safe errors; no ambient credential merge."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tau_personal.runtime.diagnostics import Diagnostic, Reason, Stage
 from tau_personal.runtime.host import HostSettings
 
 
 class ConfigError(ValueError):
-    pass
+    def __init__(self, field: str | None = None, reason: Reason = Reason.CONFIG) -> None:
+        self.diagnostic = Diagnostic(Stage.CONFIG, reason, field=field)
+        super().__init__(self.diagnostic.status_text())
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,105 +30,133 @@ class Config:
 
 def load_config(path: Path) -> Config:
     try:
-        data = tomllib.loads(path.read_text())
-        expected = {
-            "telegram": {"token", "user_id", "chat_id"},
-            "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
-            "runtime": {"cwd", "data_dir"},
-            "resources": {
-                "trust_project",
-                "skills_enabled",
-                "extensions_enabled",
-                "extension_paths",
-                "project_extensions_enabled",
-                "auto_compact_enabled",
-            },
-        }
-        if set(data) - set(expected):
-            raise ConfigError()
-        for name, keys in expected.items():
-            section = data.get(name, {})
-            if not isinstance(section, dict) or set(section) - keys:
-                raise ConfigError()
-        tg, model, runtime, resources = (data.get(k, {}) for k in expected)
+        raw = path.read_text()
+    except OSError:
+        raise ConfigError(reason=Reason.READ) from None
+    except UnicodeError:
+        raise ConfigError(reason=Reason.TOML) from None
+    try:
+        data = tomllib.loads(raw)
+    except ValueError:
+        raise ConfigError(reason=Reason.TOML) from None
+    expected = {
+        "telegram": {"token", "user_id", "chat_id"},
+        "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
+        "runtime": {"cwd", "data_dir"},
+        "resources": {
+            "trust_project",
+            "skills_enabled",
+            "extensions_enabled",
+            "extension_paths",
+            "project_extensions_enabled",
+            "auto_compact_enabled",
+        },
+    }
+    if set(data) - set(expected):
+        raise ConfigError()
+    for name, keys in expected.items():
+        table = data.get(name, {})
+        if not isinstance(table, dict) or set(table) - keys:
+            raise ConfigError(name)
 
-        def text(section: dict[str, object], key: str) -> str:
-            value = section.get(key)
-            if not isinstance(value, str) or not value.strip() or value != value.strip():
-                raise ConfigError()
-            return value
+    def text(table: str, key: str) -> str:
+        value = data.get(table, {}).get(key)
+        if value is None or isinstance(value, str) and not value.strip():
+            raise ConfigError(f"{table}.{key}", Reason.EMPTY)
+        if not isinstance(value, str) or value != value.strip():
+            raise ConfigError(f"{table}.{key}", Reason.INVALID)
+        return value
 
-        def integer(
-            section: dict[str, object],
-            key: str,
-            default: int | None = None,
-            *,
-            maximum: int = 1000000000,
-        ) -> int:
-            value = section.get(key, default)
-            if type(value) is not int or not 0 < value <= maximum:
-                raise ConfigError()
-            return value
+    def integer(
+        table: str, key: str, default: int | None = None, *, maximum: int = 1000000000
+    ) -> int:
+        value = data.get(table, {}).get(key, default)
+        if type(value) is not int or not 0 < value <= maximum:
+            raise ConfigError(f"{table}.{key}", Reason.INVALID)
+        return value
 
-        def flag(key: str) -> bool:
-            value = resources.get(key, False)
-            if type(value) is not bool:
-                raise ConfigError()
-            return value
+    def flag(key: str) -> bool:
+        value = data.get("resources", {}).get(key, False)
+        if type(value) is not bool:
+            raise ConfigError(f"resources.{key}", Reason.INVALID)
+        return value
 
-        def location(value: str) -> Path:
-            resolved = Path(value).expanduser()
-            return (
-                resolved if resolved.is_absolute() else path.resolve().parent / resolved
-            ).resolve()
+    def location(value: str, field: str) -> Path:
+        try:
+            p = Path(value).expanduser()
+            return (p if p.is_absolute() else path.resolve().parent / p).resolve()
+        except (OSError, RuntimeError, ValueError):
+            raise ConfigError(field, Reason.INVALID) from None
 
-        url = text(model, "base_url")
+    url = text("model", "base_url")
+    try:
         parsed = urlsplit(url)
-        if (
-            not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-            or any(c.isspace() or ord(c) < 32 for c in url)
-            or not (
+        _ = parsed.port
+        valid = (
+            bool(parsed.hostname)
+            and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+            and not any(c.isspace() or ord(c) < 32 for c in url)
+            and (
                 parsed.scheme == "https"
                 or parsed.scheme == "http"
                 and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
             )
-        ):
-            raise ConfigError()
-        _ = parsed.port
-        extensions = resources.get("extension_paths", [])
-        if not isinstance(extensions, list) or any(
-            not isinstance(v, str) or not v.strip() for v in extensions
-        ):
-            raise ConfigError()
-        settings = HostSettings(
-            cwd=location(text(runtime, "cwd")),
-            data_dir=location(text(runtime, "data_dir")),
-            model=text(model, "name"),
-            context_window_tokens=integer(model, "context_window_tokens"),
-            max_output_tokens=integer(model, "max_output_tokens", 16384),
-            trust_project=flag("trust_project"),
-            skills_enabled=flag("skills_enabled"),
-            extensions_enabled=flag("extensions_enabled"),
-            extension_paths=tuple(location(v) for v in extensions),
-            project_extensions_enabled=flag("project_extensions_enabled"),
-            auto_compact_enabled=flag("auto_compact_enabled"),
         )
-        if settings.data_dir == settings.cwd or settings.data_dir.is_relative_to(settings.cwd):
-            raise ConfigError()
-        token = text(tg, "token")
-        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
-            raise ConfigError()
-        return Config(
-            token,
-            text(model, "api_key"),
-            integer(tg, "user_id", maximum=2**52 - 1),
-            integer(tg, "chat_id", maximum=2**52 - 1),
-            url,
-            settings,
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ConfigError("model.base_url", Reason.INVALID)
+    window = integer("model", "context_window_tokens")
+    output = integer("model", "max_output_tokens", 16384)
+    if output >= window:
+        raise ConfigError("model.max_output_tokens", Reason.BUDGET)
+    cwd = location(text("runtime", "cwd"), "runtime.cwd")
+    home = location(text("runtime", "data_dir"), "runtime.data_dir")
+    if not cwd.is_dir():
+        raise ConfigError("runtime.cwd", Reason.INVALID)
+    if home == cwd or home.is_relative_to(cwd):
+        raise ConfigError("runtime.data_dir", Reason.INVALID)
+    resources = data.get("resources", {})
+    extension_paths = resources.get("extension_paths", [])
+    if not isinstance(extension_paths, list) or any(
+        not isinstance(v, str) or not v.strip() for v in extension_paths
+    ):
+        raise ConfigError("resources.extension_paths", Reason.INVALID)
+    trust, skills, extensions, project, auto = (
+        flag(k)
+        for k in (
+            "trust_project",
+            "skills_enabled",
+            "extensions_enabled",
+            "project_extensions_enabled",
+            "auto_compact_enabled",
         )
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-        raise ConfigError("配置无效/不可读；请对照新方案示例，详细内容未输出。") from None
+    )
+    if extension_paths and not extensions:
+        raise ConfigError("resources.extension_paths", Reason.RESOURCE)
+    if project and not (extensions and trust):
+        raise ConfigError("resources.project_extensions_enabled", Reason.RESOURCE)
+    settings = HostSettings(
+        cwd=cwd,
+        data_dir=home,
+        model=text("model", "name"),
+        context_window_tokens=window,
+        max_output_tokens=output,
+        trust_project=trust,
+        skills_enabled=skills,
+        extensions_enabled=extensions,
+        extension_paths=tuple(location(v, "resources.extension_paths") for v in extension_paths),
+        project_extensions_enabled=project,
+        auto_compact_enabled=auto,
+    )
+    token = text("telegram", "token")
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
+        raise ConfigError("telegram.token", Reason.INVALID)
+    return Config(
+        token,
+        text("model", "api_key"),
+        integer("telegram", "user_id", maximum=2**52 - 1),
+        integer("telegram", "chat_id", maximum=2**52 - 1),
+        url,
+        settings,
+    )

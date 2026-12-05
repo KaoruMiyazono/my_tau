@@ -10,6 +10,13 @@ from typing import Any, cast
 from tau_agent.provider import ModelProvider
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
 from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.diagnostics import (
+    Diagnostic,
+    Reason,
+    SafeFailure,
+    Stage,
+    exception_diagnostic,
+)
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation
 from tau_personal.runtime.worker import Worker
 
@@ -60,19 +67,24 @@ class Application:
         if any(
             (root / name).exists() for name in ("routes.jsonl", "requests", "telegram", "sessions")
         ):
-            raise RuntimeError("Legacy state detected; use a fresh CodingSession state root")
-        self.store = ChannelStore(
-            root / "telegram.sqlite3",
-            binding=(bot_id, self.user_id, self.chat_id, str(self.settings.cwd.resolve())),
-        )
+            raise SafeFailure(Diagnostic(Stage.STATE, Reason.LEGACY))
+        try:
+            self.store = ChannelStore(
+                root / "telegram.sqlite3",
+                binding=(bot_id, self.user_id, self.chat_id, str(self.settings.cwd.resolve())),
+            )
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         try:
             self.store.recover()
             self.worker = Worker(self.store, self.factory)
             self.worker.start()
             self.sender = asyncio.create_task(self._send_loop(), name="personal-telegram-sender")
-        except BaseException:
+        except BaseException as error:
             self.store.aclose()
             self.store = None
+            if isinstance(error, Exception):
+                raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
             raise
 
     def _authorized(self, message: dict[str, Any]) -> bool:
@@ -143,9 +155,9 @@ class Application:
             )
         if self.last_delivery is not None:
             text += (
-                f"\n最近发送 HTTP {self.last_delivery.status or '未报告'}；"
-                f"API {self.last_delivery.code or '未报告'}；"
-                f"送达未确认 {self.last_delivery.uncertain}。未自动重发不明结果。"
+                "\n最近发送诊断（本进程）："
+                + self.last_delivery.diagnostic.status_text()
+                + f"送达未确认 {self.last_delivery.uncertain}。未自动重发不明结果。"
             )
         return text
 
@@ -204,7 +216,19 @@ class Application:
                 {self.poller, self.sender, self.worker.runner}, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
-                task.result()
+                try:
+                    task.result()
+                except (SafeFailure, TelegramError):
+                    raise
+                except Exception as error:
+                    stage = (
+                        Stage.DELIVERY
+                        if task is self.sender
+                        else Stage.POLLING
+                        if task is self.poller
+                        else Stage.REQUEST
+                    )
+                    raise SafeFailure(exception_diagnostic(error, stage)) from None
             raise RuntimeError("A supervised frontend task stopped unexpectedly")
         finally:
             await self.aclose()
@@ -217,9 +241,14 @@ class Application:
         try:
             if self.worker is not None:
                 await self.worker.aclose()
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
         finally:
             if self.store is not None:
-                self.store.aclose()
+                try:
+                    self.store.aclose()
+                except Exception as error:
+                    raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
 
     async def aclose(self) -> None:
         if self._close_task is None:

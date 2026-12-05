@@ -8,6 +8,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.diagnostics import (
+    Diagnostic,
+    Reason,
+    SafeFailure,
+    Stage,
+    exception_diagnostic,
+)
 from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
 
 
@@ -44,6 +51,8 @@ class Worker:
         self.runner: asyncio.Task[None] | None = None
         self.closing = False
         self.failed = False
+        self.last_diagnostic: Diagnostic | None = None
+        self.last_diagnostic_message: int | None = None
 
     def start(self) -> None:
         if self.runner is not None or self.closing:
@@ -119,20 +128,37 @@ class Worker:
                             "timeout",
                             "操作超时；已等待本地清理。外部效果/用量可能已发生。",
                         )
+                        self.last_diagnostic = Diagnostic(Stage.REQUEST, Reason.TIMEOUT)
                     elif self.active.cancelled():
                         status, reply = "cancelled", "操作已取消；这不表示工具未执行或模型未计费。"
+                        self.last_diagnostic = Diagnostic(Stage.REQUEST, Reason.CANCELLED)
                     else:
                         try:
                             result = self.active.result()
-                        except Exception:
+                        except Exception as error:
+                            diagnostic = exception_diagnostic(
+                                error, Stage.COMPACTION if job.kind == "compact" else Stage.SESSION
+                            )
+                            self.last_diagnostic, self.last_diagnostic_message = (
+                                diagnostic,
+                                job.message_id,
+                            )
                             self.store.finish(
                                 job.message_id,
                                 "failed",
-                                "原生会话操作失败；详细错误未转发。已停止继续执行，未自动重试。",
+                                "原生会话操作失败；已停止继续执行，未自动重试。\n"
+                                + diagnostic.status_text(),
                             )
-                            raise RuntimeError("Native session requires attention") from None
+                            raise SafeFailure(diagnostic) from None
                         status = "succeeded" if result.ok else "rejected"
                         reply = result.text
+                        if not result.ok:
+                            self.last_diagnostic = result.diagnostic or Diagnostic(
+                                Stage.REQUEST, Reason.UNKNOWN
+                            )
+                    if status != "succeeded" and self.last_diagnostic is not None:
+                        self.last_diagnostic_message = job.message_id
+                        reply += "\n" + self.last_diagnostic.status_text()
                     self.store.finish(job.message_id, status, reply)
                 finally:
                     await self._drain_active()
@@ -141,9 +167,9 @@ class Worker:
                     self.queue.task_done()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             self.failed = True
-            raise RuntimeError("Request owner stopped; raw failure withheld") from None
+            raise SafeFailure(exception_diagnostic(error, Stage.REQUEST)) from None
         finally:
             self.closing = True
             while not self.queue.empty():
@@ -154,7 +180,13 @@ class Worker:
     def status_text(self) -> str:
         state = "故障/关闭" if self.failed or self.closing else self.active_kind or "就绪"
         text = f"Agent {state}；等待 {self.queue.qsize()} 条。"
-        return text + ("\n" + self.host.status_text() if self.host else "尚未打开 CodingSession。")
+        text += "\n" + self.host.status_text() if self.host else "尚未打开 CodingSession。"
+        if self.last_diagnostic is not None:
+            text += (
+                f"\n最近未成功操作诊断（本进程，请求 #{self.last_diagnostic_message}）："
+                + self.last_diagnostic.status_text()
+            )
+        return text
 
     async def aclose(self) -> None:
         self.closing = True

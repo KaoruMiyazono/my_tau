@@ -18,6 +18,13 @@ from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager
 from tau_coding.session_preparation import prepare_coding_session
+from tau_personal.runtime.diagnostics import (
+    Diagnostic,
+    Reason,
+    SafeFailure,
+    Stage,
+    model_diagnostic,
+)
 
 Operation = Literal["prompt", "compact", "new"]
 
@@ -55,6 +62,7 @@ class HostSettings:
 class RunResult:
     ok: bool
     text: str
+    diagnostic: Diagnostic | None = None
 
 
 class CodingSessionHost:
@@ -86,7 +94,7 @@ class CodingSessionHost:
                 cwd=settings.cwd, model=settings.model, provider_name="personal", title="Telegram"
             )
         elif not record.path.is_file():
-            raise RuntimeError("Native session transcript missing; refusing silent replacement")
+            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.MISSING_SESSION))
         metadata = OpenAICompatibleProviderConfig(
             name="personal",
             models=(settings.model,),
@@ -158,6 +166,7 @@ class CodingSessionHost:
                     return RunResult(
                         False,
                         "未压缩：原生压缩未满足条件；未转发错误正文。可能已有摘要用量。",
+                        Diagnostic(Stage.COMPACTION, Reason.CONDITION),
                     )
                 return RunResult(
                     True,
@@ -176,10 +185,8 @@ class CodingSessionHost:
             if last is None:
                 return RunResult(True, "请求已由原生输入流程处理；无最终文本回复。")
             if last.stop_reason != "stop":
-                label = {"length": "输出截断", "aborted": "已取消", "error": "模型调用失败"}.get(
-                    last.stop_reason, "未产生正常最终回答"
-                )
-                return RunResult(False, label + "；原始状态由 CodingSession 保存，未转发错误正文。")
+                diagnostic = model_diagnostic(last)
+                return RunResult(False, "模型未产生正常最终回答。", diagnostic)
             return RunResult(True, last.text or "模型未返回可显示的文本。")
 
     def cancel(self) -> None:

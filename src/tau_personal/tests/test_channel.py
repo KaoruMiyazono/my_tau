@@ -157,5 +157,5 @@ def test_rate_limit_scheduling_does_not_block_other_groups(tmp_path):
 def test_binding_mismatch_is_rejected(tmp_path):
     state = store(tmp_path)
     state.aclose()
-    with pytest.raises(RuntimeError, match="binding"):
+    with pytest.raises(RuntimeError, match="绑定不同"):
         ChannelStore(tmp_path / "channel.sqlite3", binding=(999, 7, 7, "synthetic-workspace"))

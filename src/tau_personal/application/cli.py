@@ -6,56 +6,72 @@ import argparse
 import asyncio
 import os
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 
 from tau_ai.env import OpenAICompatibleConfig
 from tau_ai.openai_compatible import OpenAICompatibleProvider
-from tau_personal.application.config import Config, load_config
+from tau_personal.application.config import Config, ConfigError, load_config
 from tau_personal.channels.telegram.app import Application
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
+from tau_personal.runtime.diagnostics import (
+    Diagnostic,
+    Reason,
+    SafeFailure,
+    Stage,
+    exception_diagnostic,
+)
 
 
 @contextmanager
 def process_lock(root: Path) -> Iterator[None]:
     if os.name != "posix":
-        raise RuntimeError("This frontend currently requires POSIX process locking")
+        raise SafeFailure(Diagnostic(Stage.LOCK, Reason.PLATFORM))
     import fcntl
 
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (root / "telegram.lock").open("a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise RuntimeError("Another frontend owns this state directory") from None
+        except BlockingIOError:
+            raise SafeFailure(Diagnostic(Stage.LOCK, Reason.LOCKED)) from None
         try:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-async def serve(config: Config) -> None:
-    peer = TelegramClient(config.token)
-    provider = OpenAICompatibleProvider(
-        OpenAICompatibleConfig(
-            api_key=config.api_key,
-            base_url=config.base_url,
-            max_retries=0,
-            max_tokens=config.host.max_output_tokens,
-            provider_name="personal",
-            supports_images=False,
-        )
-    )
+async def _close_resource(close: Callable[[], Awaitable[None]]) -> None:
     try:
-        await Application(
-            config.host, provider, peer, user_id=config.user_id, chat_id=config.chat_id
-        ).run()
-    finally:
-        try:
-            await provider.aclose()
-        finally:
-            await peer.aclose()
+        await close()
+    except Exception as error:
+        raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
+
+
+async def serve(config: Config) -> None:
+    try:
+        async with AsyncExitStack() as resources:
+            peer = TelegramClient(config.token)
+            resources.push_async_callback(_close_resource, peer.aclose)
+            provider = OpenAICompatibleProvider(
+                OpenAICompatibleConfig(
+                    api_key=config.api_key,
+                    base_url=config.base_url,
+                    max_retries=0,
+                    max_tokens=config.host.max_output_tokens,
+                    provider_name="personal",
+                    supports_images=False,
+                )
+            )
+            resources.push_async_callback(_close_resource, provider.aclose)
+            await Application(
+                config.host, provider, peer, user_id=config.user_id, chat_id=config.chat_id
+            ).run()
+    except (SafeFailure, TelegramError):
+        raise
+    except Exception as error:
+        raise SafeFailure(exception_diagnostic(error, Stage.INITIALIZE)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-host-tools", action="store_true", help="Accept non-sandboxed host tools"
     )
     args = parser.parse_args(argv)
+    phase = Stage.CONFIG
     try:
         config = load_config(args.config)
         if args.check_config:
@@ -76,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.allow_host_tools:
             print("未启动：需显式 --allow-host-tools；cwd/trust 不是 OS 沙箱。", file=sys.stderr)
             return 2
+        phase = Stage.LOCK
         old_umask = os.umask(0o077)
         try:
             with process_lock(config.host.data_dir):
@@ -85,18 +103,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except KeyboardInterrupt:
         return 0
-    except TelegramError as error:
-        print(
-            f"Telegram 请求失败：HTTP {error.status or '未报告'}，API {error.code or '未报告'}；"
-            "检查网络/代理、凭证或轮询冲突。详细内容未输出。",
-            file=sys.stderr,
-        )
+    except ConfigError as error:
+        print(error.diagnostic.status_text(), file=sys.stderr)
         return 1
-    except Exception:
-        print(
-            "启动/运行失败：检查新配置、状态目录、进程锁和服务连接；详细内容未输出。",
-            file=sys.stderr,
-        )
+    except TelegramError as error:
+        print(error.diagnostic.status_text(), file=sys.stderr)
+        return 1
+    except SafeFailure as error:
+        print(error.diagnostic.status_text(), file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(exception_diagnostic(error, phase).status_text(), file=sys.stderr)
         return 1
 
 

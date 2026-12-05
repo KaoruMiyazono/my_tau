@@ -1,0 +1,173 @@
+"""Small frontend diagnostics: fixed labels and native structured evidence only."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+
+import httpx
+
+from tau_agent.messages import AssistantMessage
+
+
+class Stage(StrEnum):
+    CONFIG = "配置读取/校验"
+    LOCK = "进程锁"
+    INITIALIZE = "客户端初始化"
+    IDENTITY = "Telegram 身份检查"
+    WEBHOOK = "Telegram webhook 检查"
+    STATE = "渠道状态库"
+    POLLING = "Telegram 轮询"
+    DELIVERY = "Telegram 发送"
+    SESSION = "原生会话准备/操作"
+    MODEL = "模型调用"
+    COMPACTION = "原生压缩"
+    REQUEST = "请求执行"
+    SHUTDOWN = "资源关闭"
+
+
+class Reason(StrEnum):
+    UNKNOWN = "原生信息不足，原因未知"
+    CONDITION = "未满足原生操作条件，可能已有摘要用量"
+    CONFIG = "配置结构/字段不符合新方案"
+    READ = "文件不可读或不存在"
+    TOML = "TOML 语法无效"
+    EMPTY = "必填值为空"
+    INVALID = "字段格式/类型/取值无效"
+    BUDGET = "输出必须为正整数且小于显式上下文窗口"
+    RESOURCE = "资源/扩展开关缺少相应许可"
+    AUTH = "认证失败，检查对应凭证"
+    PERMISSION = "权限或访问限制"
+    RATE = "请求限流"
+    NOT_FOUND = "接口或资源不存在，核对地址/模型 ID"
+    UPSTREAM = "上游 HTTP 请求失败"
+    CONTEXT = "结构化错误码确认上下文超限"
+    OUTPUT = "模型输出截断/达到输出限制"
+    CANCELLED = "操作已取消，不代表无副作用或费用"
+    TIMEOUT = "操作超时，不代表无副作用或费用"
+    NETWORK = "网络传输异常"
+    CONFLICT = "轮询冲突，检查重复 Bot 进程或 webhook"
+    STORAGE = "存储操作异常，未自动重试"
+    LOCKED = "另一个进程持有状态目录锁"
+    PLATFORM = "当前平台不支持所需进程锁"
+    WEBHOOK = "已有 webhook，未删除或替换"
+    LEGACY = "检测到旧版状态，请使用独立新目录"
+    BINDING = "Bot/owner/chat/cwd 绑定不同，不能混用状态目录"
+    MISSING_SESSION = "已索引原生会话文件缺失，未偷偷新建替代"
+
+
+CONFIG_FIELDS = frozenset(
+    {
+        "telegram",
+        "model",
+        "runtime",
+        "resources",
+        "telegram.token",
+        "telegram.user_id",
+        "telegram.chat_id",
+        "model.api_key",
+        "model.name",
+        "model.base_url",
+        "model.context_window_tokens",
+        "model.max_output_tokens",
+        "runtime.cwd",
+        "runtime.data_dir",
+        "resources.extension_paths",
+        "resources.trust_project",
+        "resources.skills_enabled",
+        "resources.extensions_enabled",
+        "resources.project_extensions_enabled",
+        "resources.auto_compact_enabled",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostic:
+    stage: Stage
+    reason: Reason
+    http_status: int | None = None
+    api_code: int | None = None
+    field: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stage, Stage) or not isinstance(self.reason, Reason):
+            raise ValueError("Diagnostic labels must be fixed enums")
+        for value, minimum in ((self.http_status, 100), (self.api_code, 400)):
+            if value is not None and (type(value) is not int or not minimum <= value <= 599):
+                raise ValueError("Invalid structured status")
+        if self.field is not None and self.field not in CONFIG_FIELDS:
+            raise ValueError("Invalid safe configuration field")
+
+    def status_text(self) -> str:
+        field = f"；字段：{self.field}" if self.field else ""
+        return (
+            f"阶段：{self.stage}；原因：{self.reason}{field}。\n"
+            f"HTTP：{self.http_status if self.http_status is not None else '未报告'}"
+            + (f"；Telegram API：{self.api_code}" if self.api_code is not None else "")
+            + "。未输出原始错误正文。"
+        )
+
+
+class SafeFailure(RuntimeError):
+    def __init__(self, diagnostic: Diagnostic) -> None:
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic.status_text())
+
+
+def status_reason(status: int | None) -> Reason:
+    if status is None:
+        return Reason.UNKNOWN
+    return {401: Reason.AUTH, 403: Reason.PERMISSION, 404: Reason.NOT_FOUND, 429: Reason.RATE}.get(
+        status, Reason.UPSTREAM if status is not None and status >= 400 else Reason.UNKNOWN
+    )
+
+
+def model_diagnostic(message: AssistantMessage) -> Diagnostic:
+    status = None
+    context = False
+    for diagnostic in message.diagnostics or ():
+        if diagnostic.type != "provider_error":
+            continue
+        details = diagnostic.details or {}
+        candidate = details.get("status_code")
+        if type(candidate) is int and 100 <= candidate <= 599:
+            status = candidate
+        event = details.get("event")
+        error = event.get("error") if isinstance(event, dict) else None
+        if isinstance(error, dict) and error.get("code") in (
+            "context_length_exceeded",
+            "context_window_exceeded",
+        ):
+            context = True
+    reason = status_reason(status)
+    if context and reason in {Reason.UNKNOWN, Reason.UPSTREAM}:
+        reason = Reason.CONTEXT
+    if reason == Reason.UNKNOWN:
+        reason = (
+            Reason.OUTPUT
+            if message.stop_reason == "length"
+            else Reason.CANCELLED
+            if message.stop_reason == "aborted"
+            else Reason.UNKNOWN
+        )
+    return Diagnostic(Stage.MODEL, reason, http_status=status)
+
+
+def exception_diagnostic(error: BaseException, stage: Stage) -> Diagnostic:
+    if isinstance(error, SafeFailure):
+        return error.diagnostic
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        if type(code) is int and 100 <= code <= 599:
+            return Diagnostic(stage, status_reason(code), http_status=code)
+        return Diagnostic(stage, Reason.UNKNOWN)
+    reason = (
+        Reason.NETWORK
+        if isinstance(error, httpx.TransportError)
+        else Reason.STORAGE
+        if isinstance(error, (OSError, sqlite3.Error))
+        else Reason.UNKNOWN
+    )
+    return Diagnostic(stage, reason)

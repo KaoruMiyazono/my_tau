@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from tau_personal.channels.telegram.client import chunks
+from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +43,7 @@ class ChannelStore:
             encoded = json.dumps([1, *binding], separators=(",", ":"))
             row = self.db.execute("SELECT value FROM meta WHERE key='binding'").fetchone()
             if row is not None and row[0] != encoded:
-                raise RuntimeError("Channel binding differs; use a separate state directory")
+                raise SafeFailure(Diagnostic(Stage.STATE, Reason.BINDING))
             if row is None:
                 self.db.execute("INSERT INTO meta VALUES('binding',?)", (encoded,))
         except BaseException:
