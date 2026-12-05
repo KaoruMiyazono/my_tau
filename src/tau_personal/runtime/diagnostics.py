@@ -77,6 +77,8 @@ CONFIG_FIELDS = frozenset(
         "model.max_output_tokens",
         "runtime.cwd",
         "runtime.data_dir",
+        "runtime.watch_data_root",
+        "runtime.system_prompt_file",
         "resources.extension_paths",
         "resources.trust_project",
         "resources.skills_enabled",

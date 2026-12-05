@@ -18,6 +18,10 @@ max_output_tokens = 16384
 # 相对路径基于“私有配置文件”所在目录，而非此示例所在目录。
 cwd = "."
 data_dir = "~/.tau-personal-coding"
+# 可选健康模式：任一字段启用后仅开放 watch_status / health_summary，不再提供编码工具。
+# watch_data_root = "/path/to/watch-output"
+# system_prompt_file = "src/tau_personal/prompts/health_agent.md"
+# 不会改采集器；数据根不能包含上面的 data_dir。扩展仅显式加载，不暗开资源目录。
 
 [resources]
 # CodingSession 的资源/扩展机制，不是沙箱。受信扩展可以执行宿主代码。

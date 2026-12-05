@@ -69,6 +69,16 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
+## 可选腕表健康模式
+
+新私有配置的 `[runtime]` 可显式添加 `watch_data_root` 和 `system_prompt_file`（相对配置文件解析）。任一字段存在即启用健康模式，公共工具 allow-list 只允许 `watch_status` / `health_summary`；不再提供 read/write/edit/bash 等编码工具。未配置时原 coding 模式不变。
+
+`watch_status` 经原生 ExtensionAPI 注册，以 `asyncio.to_thread` 只读查询状态 JSON，不读取采集器配置/数据库、不 import 采集器、不探测 PID、不启停进程。心跳可能过期、缺失或来自未来，状态记录不是存活证明。工具仅展示固定状态、消息数和更新时间，不回显原始错误正文。
+
+数据源与 `data_dir` 必须互不包含；建议使用独立健康工作区与全新 Agent 状态目录，不混入既有编码会话。扩展 setup 捕获加载当时的数据根，短期环境桥恢复原值、同事件循环串行；不支持跨线程并发装配。工具白名单/项目 trust 不是 OS 沙箱；显式受信的其他扩展仍有宿主权限。不自动改真实配置或重启服务。
+
+健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；不能承诺“健康数据不外传”。切片 A 只接通状态工具与配置字段，汇总和 prompt 分别在后续切片完成。
+
 ## 开发工作流 Skill
 
 仓库资源：`resources/skills/development-workflow/SKILL.md`，使用 Tau 原生发现、索引和 prompt 展开，不创建额外 Agent 或工作流引擎。

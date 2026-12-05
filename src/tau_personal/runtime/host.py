@@ -20,7 +20,7 @@ from tau_coding.provider_config import OpenAICompatibleProviderConfig, ProviderS
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager, validate_session_id
-from tau_coding.session_preparation import prepare_coding_session
+from tau_coding.session_preparation import PreparedCodingSession, prepare_coding_session
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -30,6 +30,7 @@ from tau_personal.runtime.diagnostics import (
 )
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
+from tau_personal.runtime.watch_environment import watch_environment
 
 Operation = Literal["prompt", "compact", "new", "resume"]
 
@@ -47,6 +48,12 @@ class HostSettings:
     extension_paths: tuple[Path, ...] = ()
     project_extensions_enabled: bool = False
     auto_compact_enabled: bool = False
+    watch_data_root: Path | None = None
+    system_prompt_file: Path | None = None
+
+    @property
+    def health_mode(self) -> bool:
+        return self.watch_data_root is not None or self.system_prompt_file is not None
 
     @property
     def tau_paths(self) -> TauPaths:
@@ -61,6 +68,10 @@ class HostSettings:
             or not 0 < self.max_output_tokens < self.context_window_tokens
         ):
             raise ValueError("Invalid explicit model budget")
+        if self.watch_data_root is not None:
+            source, state = self.watch_data_root.resolve(), self.data_dir.resolve()
+            if state.is_relative_to(source) or source.is_relative_to(state):
+                raise ValueError("Agent state and watch data must be disjoint")
         if self.extension_paths and not self.extensions_enabled:
             raise ValueError("Explicit extensions require opt-in")
         if self.project_extensions_enabled and not (self.extensions_enabled and self.trust_project):
@@ -141,7 +152,13 @@ class CodingSessionHost:
             context_windows={settings.model: settings.context_window_tokens},
             max_retries=0,
         )
-        prepared = await prepare_coding_session(
+        health_extension = Path(__file__).parents[1] / "extensions" / "watch_tools.py"
+        extra_paths = (
+            tuple(dict.fromkeys((health_extension, *settings.extension_paths)))
+            if settings.health_mode
+            else settings.extension_paths
+        )
+        prepared = await self._prepare_native(
             CodingSessionConfig(
                 provider=self.provider,
                 model=settings.model,
@@ -167,7 +184,10 @@ class CodingSessionHost:
                 trust_interactive=False,
                 skills_enabled=settings.skills_enabled,
                 extensions_enabled=settings.extensions_enabled,
-                extension_paths=settings.extension_paths,
+                extension_paths=extra_paths,
+                allowed_tool_names=frozenset({"watch_status", "health_summary"})
+                if settings.health_mode
+                else None,
                 project_extensions_enabled=settings.project_extensions_enabled,
                 auto_compact_enabled=settings.auto_compact_enabled,
             )
@@ -192,6 +212,12 @@ class CodingSessionHost:
             await session.aclose()
             raise
         return session
+
+    async def _prepare_native(self, config: CodingSessionConfig) -> PreparedCodingSession:
+        if self.settings.health_mode:
+            async with watch_environment(self.settings.watch_data_root):
+                return await prepare_coding_session(config)
+        return await prepare_coding_session(config)
 
     async def _refresh_preview(self, session: CodingSession) -> None:
         try:

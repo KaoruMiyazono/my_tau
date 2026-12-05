@@ -42,7 +42,7 @@ def load_config(path: Path) -> Config:
     expected = {
         "telegram": {"token", "user_id", "chat_id"},
         "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
-        "runtime": {"cwd", "data_dir"},
+        "runtime": {"cwd", "data_dir", "watch_data_root", "system_prompt_file"},
         "resources": {
             "trust_project",
             "skills_enabled",
@@ -116,6 +116,19 @@ def load_config(path: Path) -> Config:
         raise ConfigError("runtime.cwd", Reason.INVALID)
     if home == cwd or home.is_relative_to(cwd):
         raise ConfigError("runtime.data_dir", Reason.INVALID)
+    runtime = data.get("runtime", {})
+    watch = (
+        location(text("runtime", "watch_data_root"), "runtime.watch_data_root")
+        if "watch_data_root" in runtime
+        else None
+    )
+    prompt = (
+        location(text("runtime", "system_prompt_file"), "runtime.system_prompt_file")
+        if "system_prompt_file" in runtime
+        else None
+    )
+    if watch is not None and (home.is_relative_to(watch) or watch.is_relative_to(home)):
+        raise ConfigError("runtime.watch_data_root", Reason.INVALID)
     resources = data.get("resources", {})
     extension_paths = resources.get("extension_paths", [])
     if not isinstance(extension_paths, list) or any(
@@ -148,6 +161,8 @@ def load_config(path: Path) -> Config:
         extension_paths=tuple(location(v, "resources.extension_paths") for v in extension_paths),
         project_extensions_enabled=project,
         auto_compact_enabled=auto,
+        watch_data_root=watch,
+        system_prompt_file=prompt,
     )
     token = text("telegram", "token")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
