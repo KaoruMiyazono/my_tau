@@ -153,6 +153,7 @@ async def test_environment_bridge_serializes_and_restores_on_cancel(tmp_path, mo
 
 def test_optional_config_paths_are_relative_and_source_cannot_contain_agent_state(tmp_path):
     path = config_file(tmp_path)
+    (tmp_path / "health.md").write_text("# 合成健康 prompt", encoding="utf-8")
     path.write_text(
         path.read_text() + 'watch_data_root = "watch"\nsystem_prompt_file = "health.md"\n'
     )

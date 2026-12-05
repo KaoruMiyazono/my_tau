@@ -22,6 +22,8 @@ src/tau_personal/
   runtime/                  # native host、单 owner Worker、运行状态
   channels/telegram/        # 授权、HTTP、SQLite 渠道投递
   examples/                 # 公开配置示例
+  extensions/               # 原生 ExtensionAPI 装配的只读腕表领域工具
+  prompts/                  # 显式配置加载的中文健康人格 Markdown
   resources/skills/         # 标准原生 SKILL.md
   tests/                    # 全部新增离线测试
   dev-notes/                # 每个切片的计划、决策与验证
@@ -63,7 +65,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --allow-host-tools
 ```
 
-检查配置完全离线，不验证密钥或实际模型能力，也不加载资源/建立状态目录。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
+检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills；若显式配置健康 prompt，会只读校验该 Markdown，不读取采集数据。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
 
 `/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
@@ -79,7 +81,25 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 `health_summary(date="YYYY-MM-DD", user_id=可选)` 只扫描该用户/本地日期的 00–23 小时 CSV；单用户自动选择，多用户先列编号追问。BOM、无效标记、非有限数值和追加残缺行均有处理，跳过损坏记录会明示。心率/血氧是有效样本统计；步数/卡路里仅为上报值之和，未去重、未确认增量口径，不可当作真实日总量；未核实的指标单位标为原始上报单位。其他指标的 0 等设备占位值可能影响统计，不自动猜测缺测含义。
 
-每次扫描最多读取 64 MiB / 200000 条记录，超过则拒绝给出全日汇总，不伪装成完整统计；正常读取也不是跨小时文件的冻结一致性快照。摘要不包含 MAC、verification、topic 或原始行。健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；不能承诺“健康数据不外传”。健康人格 prompt 在切片 C 接入。
+每次扫描最多读取 64 MiB / 200000 条记录，超过则拒绝给出全日汇总，不伪装成完整统计；正常读取也不是跨小时文件的冻结一致性快照。摘要不包含 MAC、verification、topic 或原始行。健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；不能承诺“健康数据不外传”。
+
+人格文件是 `prompts/health_agent.md`。host 只读加载显式 Markdown 正文，传给真实公共 `CodingSessionConfig.custom_system_prompt`（不是不存在的路径参数）；custom 替换默认编码主段，原生日期/cwd/显式项目上下文仍可能追加。文件须为非空 UTF-8 Markdown、至多 64 KiB，且不能位于采集数据根内；错误只显示安全字段诊断。重启/新建或切换不同会话时重新读取，当前会话不热更新。
+
+用户自行调整**新配置**的 `[runtime]`，这里不改真实文件、不建真实工作区、不自动重启：
+
+```toml
+[runtime]
+cwd = "/path/to/existing-health-workspace"
+data_dir = "~/.tau-personal-health"
+# 此目录须直接含 users/、state/，不是凭猜测指定采集器项目根。
+watch_data_root = "/path/to/watch-output"
+# 下面相对路径仅适用于私有配置在仓库根的情况，否则填文件的实际绝对路径。
+system_prompt_file = "src/tau_personal/prompts/health_agent.md"
+```
+
+保留其余 Telegram/model 必填字段，不复制旧配置整份覆盖；扩展目录开关不必为此打开。仍用原模块入口与 `--allow-host-tools`，不要同时运行同 Token 的两个 poller。健康工作区 AGENTS.md 建议草稿仅在 [C devnote](dev-notes/016-health-persona-prompt.md)，未安装，显式 trust_project 仍由用户决定。
+
+人格指引首次健康查询先说明摘要处理边界、询问是否继续；获理解同意后“今天状态”先 watch_status、读结果再 health_summary，不猜多用户身份、不诊断/用药、紧急症状优先就医。该知情提示是模型指引，**不是通道层硬拦截或经真实模型验证的隐私同意机制**；已发送的用户消息本来就可能进入模型。离线 FakeProvider 只验证装配与可执行链路，不证明真实模型遵循程度或医疗质量。
 
 ## 开发工作流 Skill
 
@@ -123,7 +143,11 @@ S12 的编号/恢复实现与故障验证见 [记录](dev-notes/012-short-sessio
 
 复用 public native path_to_entry 与 set_session_name，把预览存原生标题元数据；已显式命名的标题保留。新/继续使用的会话自动补；旧的空白概览在恢复后补，不在列表时批量读 transcript。标题更新失败是辅助元数据警告，不将已完成业务重跑。常见凭证、URL/绝对路径、长标识和控制字符做隐藏/限长，但这不是全局 DLP。
 
-## 最新验证（S12–S13）
+## 健康 A–C 验证
+
+personal 离线测试 200 passed；新增源代码 strict mypy、Ruff/format 通过。包含真实原生扩展加载、只读打开范围/源树不变、配置正文注入、FakeProvider 顺序查询与虚构写工具拒绝；不包含真实采集数据、远程模型、服务启停或隐私合规认证。全仓回归结果见 [C devnote](dev-notes/016-health-persona-prompt.md)。
+
+## S12–S13 验证（历史结果）
 
 内部累计 **150 passed**，相关 native 联合 **546 passed**（`-W error`）。全量 **2397 passed / 2 skipped**；native mypy 125、personal strict mypy 18 source files，目标 Ruff/format/diff 通过。全部使用临时数据和模拟 Provider，未读取真实历史或启停服务。概览实现/限制见 [S13](dev-notes/013-local-session-previews.md)。
 

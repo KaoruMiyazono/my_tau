@@ -28,6 +28,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     model_diagnostic,
 )
+from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
 from tau_personal.runtime.watch_environment import watch_environment
@@ -108,6 +109,9 @@ class CodingSessionHost:
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
+        custom_prompt = load_health_prompt(
+            settings.system_prompt_file, watch_root=settings.watch_data_root
+        )
         archived = False
         if session_id is not None:
             record = self.manager.get_session(session_id, cwd=settings.cwd)
@@ -164,6 +168,7 @@ class CodingSessionHost:
                 model=settings.model,
                 storage=JsonlSessionStorage(record.path),
                 cwd=settings.cwd,
+                custom_system_prompt=custom_prompt,
                 session_id=record.id,
                 session_manager=self.manager,
                 provider_name="personal",

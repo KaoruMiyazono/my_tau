@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from tau_personal.runtime.diagnostics import Diagnostic, Reason, Stage
+from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
+from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.host import HostSettings
 
 
@@ -129,6 +130,10 @@ def load_config(path: Path) -> Config:
     )
     if watch is not None and (home.is_relative_to(watch) or watch.is_relative_to(home)):
         raise ConfigError("runtime.watch_data_root", Reason.INVALID)
+    try:
+        load_health_prompt(prompt, watch_root=watch)
+    except SafeFailure as error:
+        raise ConfigError("runtime.system_prompt_file", error.diagnostic.reason) from None
     resources = data.get("resources", {})
     extension_paths = resources.get("extension_paths", [])
     if not isinstance(extension_paths, list) or any(

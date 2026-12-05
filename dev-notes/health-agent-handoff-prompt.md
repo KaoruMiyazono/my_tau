@@ -94,7 +94,7 @@ process.json 关键字段：`state,heartbeat_utc,pid,enabled_users,stop_reason`�
   4. 工具习惯：回答"今天状态"类问题先调 `watch_status` 确认采集正常，再调 `health_summary`
 - host 只读加载显式 system_prompt_file（非空 UTF-8 Markdown），组装 CodingSessionConfig 时传 `custom_system_prompt=文件正文`；不传不存在的 custom_system_prompt_path。
 - 单测：捕获 prepare_coding_session 配置，断言公共 custom_system_prompt 的正文正确、HostSettings 来源路径正确；坏文件友好拒绝。
-- **注意**：custom 是整段替换，编码纪律随之消失——文案里的"工具习惯"就是为此写的。
+- **注意**：custom 替换默认编码主段（不是抹掉原生日期/cwd/显式上下文等所有附加段），默认主段里的编码纪律不再自动提供，文案里的工具习惯必须自足。
   若后续实测工具调用行为变差，备选退路是改用 `append_system_prompt`（保留编码主段）；
   在 devnote 里记录这个取舍。
 - devnote 附一份"健康工作区 AGENTS.md"建议草稿（用户后续自行放置，不在本任务内安装）
@@ -130,4 +130,5 @@ process.json 关键字段：`state,heartbeat_utc,pid,enabled_users,stop_reason`�
 1. 三个切片各自有 commit 与 devnote
 2. `PYTHONPATH=src uv run pytest src/tau_personal/tests` 全绿
 3. git diff 中除用户点名的本交接文档外，没有 tau_personal 目录外改动；tau_coding/tau_agent/tau_ai 全部零改动，Telegram 通道代码/行为不变
-4. 可选端到端：设好数据根与健康 prompt 后，print 模式验证人格与工具调用（如需付费请求可跳过，仅跑单测）
+4. 离线端到端用 FakeProvider + 真实 CodingSession 验证人格正文和工具链；不要臆造 personal CLI 没有的 print 模式。真实 Telegram/模型验收仅在单独获授权后做，不能把离线通过当作真实模型/医疗可靠性证明。
+5. 首次查询的隐私说明/追问属于人格指引，不是通道层硬拦截；不得宣称已实现或验证了强制隐私同意协议，已发出的用户消息仍可能进入模型。
