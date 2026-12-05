@@ -11,6 +11,7 @@ from tau_agent.messages import TextContent
 from tau_agent.tools import AgentTool, AgentToolResult, ToolCancellationToken, ToolUpdateCallback
 from tau_agent.types import JSONValue
 from tau_coding.extensions import ExtensionAPI
+from tau_personal.extensions.health_summary import health_summary
 from tau_personal.extensions.watch_data import READ_ERROR, watch_status
 from tau_personal.runtime.watch_environment import WATCH_ROOT_ENV
 
@@ -39,6 +40,27 @@ def setup(tau: ExtensionAPI) -> None:
         except Exception:
             return _result(READ_ERROR)
 
+    async def summary_execute(
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal: ToolCancellationToken | None = None,
+        on_update: ToolUpdateCallback | None = None,
+    ) -> AgentToolResult:
+        del tool_call_id, on_update
+        day, uid = arguments.get("date"), arguments.get("user_id")
+        if (
+            set(arguments) - {"date", "user_id"}
+            or not isinstance(day, str)
+            or (uid is not None and not isinstance(uid, str))
+        ):
+            return _result("请提供 date（YYYY-MM-DD），并可选提供字符串 user_id。")
+        if signal is not None and signal.is_cancelled():
+            return _result("只读查询已取消。")
+        try:
+            return _result(await asyncio.to_thread(health_summary, root, day, uid))
+        except Exception:
+            return _result(READ_ERROR)
+
     tau.register_tool(
         AgentTool(
             name="watch_status",
@@ -50,5 +72,31 @@ def setup(tau: ExtensionAPI) -> None:
             parameters={"type": "object", "properties": {}, "additionalProperties": False},
             execute_fn=status_execute,
             prompt_snippet="只读查询腕表采集心跳和设备状态",
+        )
+    )
+    tau.register_tool(
+        AgentTool(
+            name="health_summary",
+            label="腕表健康摘要",
+            description=(
+                "按本地 YYYY-MM-DD 查询指定用户的只读腕表上报摘要；date 必填，user_id 可选。"
+                "多个用户先追问，不猜身份；今天状态先 watch_status，再调用本工具。"
+                "步数/卡路里是上报值之和，可能重复，不等于真实日总量；不提供诊断。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "本地日期 YYYY-MM-DD",
+                        "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                    },
+                    "user_id": {"type": "string", "description": "可选用户编号；多用户时先询问"},
+                },
+                "required": ["date"],
+                "additionalProperties": False,
+            },
+            execute_fn=summary_execute,
+            prompt_snippet="只读汇总本地腕表指标（非诊断）",
         )
     )
