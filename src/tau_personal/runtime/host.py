@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from tau_agent.events import MessageEndEvent
 from tau_agent.messages import AssistantMessage
 from tau_agent.provider import ModelProvider
 from tau_agent.session import JsonlSessionStorage
+from tau_coding.events import CodingSessionEvent
 from tau_coding.extensions.api import NullUiBridge
 from tau_coding.paths import TauPaths
 from tau_coding.provider_config import OpenAICompatibleProviderConfig, ProviderSettings
@@ -25,6 +28,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     model_diagnostic,
 )
+from tau_personal.runtime.progress import Progress, native_progress
 
 Operation = Literal["prompt", "compact", "new"]
 
@@ -150,7 +154,13 @@ class CodingSessionHost:
             raise
         return session
 
-    async def execute(self, operation: Operation, text: str = "") -> RunResult:
+    async def execute(
+        self,
+        operation: Operation,
+        text: str = "",
+        *,
+        on_progress: Callable[[Progress], None] | None = None,
+    ) -> RunResult:
         if self._closed or self._lock.locked():
             raise RuntimeError("CodingSession owner is closed or busy")
         async with self._lock:
@@ -177,11 +187,17 @@ class CodingSessionHost:
             if operation != "prompt" or not text.strip() or len(text) > 16000:
                 raise ValueError("Invalid frontend request")
             last: AssistantMessage | None = None
-            async for event in self.session.prompt(text):
-                if isinstance(event, MessageEndEvent) and isinstance(
-                    event.message, AssistantMessage
-                ):
-                    last = event.message
+            # Native prompt is an async generator, annotated upstream as AsyncIterator.
+            events = cast(AsyncGenerator[CodingSessionEvent, None], self.session.prompt(text))
+            async with aclosing(events) as stream:
+                async for event in stream:
+                    progress = native_progress(event)
+                    if on_progress is not None and progress is not None:
+                        on_progress(progress)
+                    if isinstance(event, MessageEndEvent) and isinstance(
+                        event.message, AssistantMessage
+                    ):
+                        last = event.message
             if last is None:
                 return RunResult(True, "请求已由原生输入流程处理；无最终文本回复。")
             if last.stop_reason != "stop":

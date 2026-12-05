@@ -16,6 +16,7 @@ from tau_personal.runtime.diagnostics import (
     exception_diagnostic,
 )
 from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
+from tau_personal.runtime.progress import MAX_PROGRESS_NOTICES, Progress, ProgressKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,9 @@ class Worker:
         self.failed = False
         self.last_diagnostic: Diagnostic | None = None
         self.last_diagnostic_message: int | None = None
+        self.latest_progress: Progress | None = None
+        self._progress_seen: set[Progress] = set()
+        self._progress_count = 0
 
     def start(self) -> None:
         if self.runner is not None or self.closing:
@@ -89,10 +93,29 @@ class Worker:
             reply = "当前没有正在执行的操作。"
         self.store.finish(mid, "succeeded", reply)
 
+    def _report(self, job: Job, progress: Progress) -> None:
+        self.latest_progress = progress
+        if progress in self._progress_seen or self._progress_count >= MAX_PROGRESS_NOTICES:
+            return
+        try:
+            self.store.queue(
+                f"{job.message_id}:progress:{self._progress_count}",
+                f"请求 #{job.message_id}：" + progress.status_text(),
+            )
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
+        self._progress_seen.add(progress)
+        self._progress_count += 1
+
     async def _execute(self, job: Job) -> RunResult:
+        self._report(job, Progress(ProgressKind.STARTED))
         if self.host is None:
             self.host = await self.factory()
-        return await self.host.execute(job.kind, job.text)
+        if job.kind == "compact":
+            self._report(job, Progress(ProgressKind.COMPACTION))
+        return await self.host.execute(
+            job.kind, job.text, on_progress=lambda event: self._report(job, event)
+        )
 
     async def _drain_active(self) -> None:
         task = self.active
@@ -116,6 +139,8 @@ class Worker:
             while not self.closing:
                 job = await self.queue.get()
                 self.active_kind = job.kind
+                self._progress_seen.clear()
+                self._progress_count = 0
                 self.store.started(job.message_id)
                 self.active = asyncio.create_task(
                     self._execute(job), name="personal-native-operation"
@@ -159,11 +184,14 @@ class Worker:
                     if status != "succeeded" and self.last_diagnostic is not None:
                         self.last_diagnostic_message = job.message_id
                         reply += "\n" + self.last_diagnostic.status_text()
+                    completion = "处理完成" if status == "succeeded" else "未正常完成"
+                    reply = f"请求 #{job.message_id} {completion}。\n" + reply
                     self.store.finish(job.message_id, status, reply)
                 finally:
                     await self._drain_active()
                     self.active = None
                     self.active_kind = None
+                    self.latest_progress = None
                     self.queue.task_done()
         except asyncio.CancelledError:
             raise
@@ -181,6 +209,8 @@ class Worker:
         state = "故障/关闭" if self.failed or self.closing else self.active_kind or "就绪"
         text = f"Agent {state}；等待 {self.queue.qsize()} 条。"
         text += "\n" + self.host.status_text() if self.host else "尚未打开 CodingSession。"
+        if self.latest_progress is not None:
+            text += "\n最近确认阶段：" + self.latest_progress.status_text()
         if self.last_diagnostic is not None:
             text += (
                 f"\n最近未成功操作诊断（本进程，请求 #{self.last_diagnostic_message}）："

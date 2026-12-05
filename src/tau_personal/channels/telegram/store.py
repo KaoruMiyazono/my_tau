@@ -103,6 +103,11 @@ class ChannelStore:
         self._transaction(
             [
                 ("UPDATE requests SET status=? WHERE id=?", (status, message_id)),
+                (
+                    "UPDATE outbox SET status='obsolete' "
+                    "WHERE group_key GLOB ? AND status='pending'",
+                    (f"{message_id}:progress:*",),
+                ),
                 *self._delivery_statements(f"{message_id}:final", reply),
             ]
         )
@@ -112,6 +117,11 @@ class ChannelStore:
             "SELECT id,status FROM requests WHERE status IN ('accepted','running')"
         ).fetchall()
         statements: list[tuple[str, tuple[object, ...]]] = [
+            (
+                "UPDATE outbox SET status='obsolete' "
+                "WHERE status='pending' AND group_key GLOB '*:progress:*'",
+                (),
+            ),
             ("UPDATE outbox SET status='uncertain' WHERE status='sending'", ()),
             (
                 "UPDATE outbox SET status='failed' WHERE status='pending' AND group_key IN "

@@ -46,10 +46,10 @@ PYTHONPATH=src uv run pytest src/tau_personal/tests -q -W error
 uv run ruff check src/tau_personal
 uv run ruff format --check src/tau_personal
 uv run mypy --strict --exclude '/tests/' src/tau_personal
-TZ=UTC uv run pytest
+TZ=UTC PYTHONPATH=src uv run pytest tests src/tau_personal/tests
 ```
 
-不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1–S5 已在本地完成离线验收，不代表真实账号已验证。
+不修改 wheel 配置，所以本目录不自动进入原 Tau wheel，也不注册 `tau-personal` 脚本；使用源码入口。S1–S5 初版与 S7–S9 目录/诊断/反馈已完成离线验收。S6 曾按用户授权启动实际 Telegram；本轮没有操作真实服务或验证模型质量。
 
 ## 显式配置与启动（由用户操作）
 
@@ -68,7 +68,14 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
-## 验收与明确取舍
+## 最新验证（S7–S9）
+
+- 内部累计 **100 passed**；native 相关联合 **441 passed**（`-W error`）。
+- 全量 **2347 passed / 2 skipped**；native mypy 125、personal strict mypy 15 source files；目标 Ruff/format/diff 通过。
+- 目录：[S7](dev-notes/007-package-layout.md)；诊断：[S8](dev-notes/008-safe-diagnostics.md)；反馈与恢复：[S9](dev-notes/009-bounded-runtime-feedback.md)。
+- 不自动重启运行中的 Bot；源码变更需用户重启后生效。没有读取本机私有配置/会话/日志或发起实机模型测试。
+
+## 初版 S5 验收与明确取舍（历史结果）
 
 - 新测试 **60 passed**；native 相关联合回归 **401 passed**（`-W error`）。
 - `TZ=UTC PYTHONPATH=src uv run pytest tests src/tau_personal/tests`：**2307 passed / 2 skipped**（Windows/PowerShell 条件）。
@@ -91,6 +98,14 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 启动失败现在只显示固定阶段/原因和可确认的字段名，例如空 Token 会指出 `telegram.token`，不再只说“启动失败”。配置读取/TOML/字段、进程锁、Telegram 身份/webhook、渠道绑定和原生会话/资源关闭分别处理。
 
 模型失败读取原生 `provider_error.details.status_code` 和已知结构化 context 错误码，区分认证/权限/限流/资源不存在/截断等；不解析服务器 body 或错误文本猜原因。当前原生适配器有些网络错误没有保留结构化网络类型，此时仍明确“原因未知”，不会为了好看伪造 HTTP。`/status` 的最近操作/投递诊断标明“本进程”；重启不能恢复的 HTTP 不编造。没有修改 native parser、请求重试或日志 schema。
+
+## 有界运行反馈
+
+普通请求、换会话、压缩排队后会有接收确认，执行时报告开始；可观察的 native 模型/工具/恢复阶段给固定标签，最终报告处理完成/未正常完成。工具仅显示 read/write/edit/bash 或“其他工具”，不显示参数、路径、输出、思考或任意扩展名。
+
+每请求最多 **8 条进度**（不含接收/最终），相同阶段+工具去重；最新阶段仍可在 `/status` 查看。快任务可能只有接收/最终，因为未发送的旧进度在完成时作废，不为了补齐动画延迟最终回复。工具错误只是进度警告，不自动认定整个请求失败。阶段标签不是 API 已发送/工具成功/费用确认的证明，也不覆盖所有内部模型调用。
+
+进度走同一 outbox，不直接发网络；发送不明不重发、不重新生成。完成/重启将 pending 进度标为 `obsolete`，避免重启后发送“正在执行”的旧提示；sending 仍按原规则恢复 uncertain。SQLite 字段结构不变但增加了这个渠道状态语义，不建议让旧版 sender 接管尚有进度的库。Agent 原生历史与摘要协议未变。
 
 ## 安全与兼容原则
 

@@ -58,9 +58,11 @@ class Application:
     async def _open_host(self) -> CodingSessionHost:
         return await CodingSessionHost.open(self.settings, self.provider)
 
+    # Open a new coding session host.
     async def start(self) -> None:
         if self.store is not None or self._close_task is not None:
             raise RuntimeError("Frontend may only be started once")
+        # 先鉴权
         bot_id, self.username = await self.peer.identity()
         await self.peer.ensure_polling()
         root = self.settings.data_dir
