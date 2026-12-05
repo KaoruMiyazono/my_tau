@@ -65,7 +65,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 检查配置完全离线，不验证密钥或实际模型能力，也不加载资源/建立状态目录。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
 
-`/help`、`/status` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/cancel` 绕过 FIFO 取消当前操作；普通文本、`/new`、`/compact` 共用一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
@@ -82,7 +82,19 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 Telegram 用法：`/skill:development-workflow 任务描述`（也支持自己的 Bot suffix）。请求仍走原 FIFO/取消/去重，实际展开由 `CodingSession.expand_prompt_text` 完成；未启用/安装时预期拒绝且不调用生成模型，之后普通请求可继续。工作流只是指引，不是测试证明、工具权限或 Git push/部署授权。
 
-## 最新验证（S7–S9）
+## `/session` 原生会话列表
+
+- `/session`：第 1 页；`/session 2`：第 2 页。每页 10 条，提供上一页/下一页提示；自己的 Bot suffix 也可用。
+- 复用 `SessionManager.list_sessions/list_archived_sessions`，只列本 Bot 独立 Tau 资源根 + 当前绑定工作目录的已索引会话，包含归档和空会话。不自动扫描旧 Harness、全局 ~/.tau、其他 cwd、未索引 transcript 或已删除的索引记录。
+- 显示原生 UUID、UTC 更新时间和当前/归档标记，不显示标题、模型私有别名、文件路径或对话片段。原生非 UUID 自定义 ID 用固定标签代替。
+- 尚未打开 Host 时也能查列表；运行中也能只读查询，不排 Agent 队列、不调用模型、不修改当前会话。分页是实时索引视图，若同时新建/更新会话，排序可能变化，不是冻结导出。
+- 这一步只做列表，不接收会话 ID 作为切换参数，不恢复/删除任何会话。索引查询错误只回安全诊断；不把旧历史导入新方案。
+
+## 最新验证（S10–S11）
+
+内部累计 **123 passed**，native session/Skills/SessionManager/extensions/tool-turn 联合 **519 passed**（`-W error`）。全量 **2370 passed / 2 skipped**；native mypy 125、personal strict mypy 17 source files；目标 Ruff/format/diff 通过。实现与验收见 [S10](dev-notes/010-development-workflow-skill.md)、[S11](dev-notes/011-native-session-listing.md)。没有修改真实配置、安装实际 Skill 或读取真实历史；由用户显式安装、启用和重启。
+
+## S7–S9 验证（历史结果）
 
 - 内部累计 **100 passed**；native 相关联合 **441 passed**（`-W error`）。
 - 全量 **2347 passed / 2 skipped**；native mypy 125、personal strict mypy 15 source files；目标 Ruff/format/diff 通过。

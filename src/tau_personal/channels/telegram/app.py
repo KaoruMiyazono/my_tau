@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -18,11 +19,13 @@ from tau_personal.runtime.diagnostics import (
     exception_diagnostic,
 )
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation
+from tau_personal.runtime.session_listing import list_sessions_text
 from tau_personal.runtime.worker import Worker
 
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
+    "/session [页码]：原生会话列表（包含归档，不切换/删除）。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
     "new/compact 与普通请求共用队列；cancel 只取消当前任务，不清空队列。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
@@ -121,6 +124,7 @@ class Application:
             self.store.advance(uid)
             return
         kind = "prompt"
+        page = 1
         if text.startswith("/"):
             name, *args = text.split(maxsplit=1)
             base, sep, suffix = name.partition("@")
@@ -128,18 +132,41 @@ class Application:
                 self.store.advance(uid)
                 return
             kind = base[1:].casefold()
-            if kind == "skill:development-workflow" and args and args[0].strip():
+            if kind == "session" and (
+                not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
+            ):
+                page = int(args[0]) if args else 1
+            elif kind == "skill:development-workflow" and args and args[0].strip():
                 kind = "prompt"
                 text = "/skill:development-workflow " + args[0].strip()
             elif args or kind not in {"start", "help", "status", "cancel", "new", "compact"}:
                 if self.store.claim(mid, "unsupported", text) == "new":
-                    self.store.finish(mid, "rejected", "不支持此命令/参数；用 /help 查看。")
+                    reply = (
+                        "用法：/session 或 /session 正整数页码；不支持切换/删除参数。"
+                        if kind == "session"
+                        else "不支持此命令/参数；用 /help 查看。"
+                    )
+                    self.store.finish(mid, "rejected", reply)
                 self.store.advance(uid)
                 return
         pending, _ = self.store.counts()
         if kind == "prompt" and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
+        elif kind == "session":
+            if self.store.claim(mid, "session", str(page)) == "new":
+                try:
+                    current = (
+                        self.worker.host.session.session_id
+                        if self.worker.host is not None
+                        else None
+                    )
+                    reply = list_sessions_text(self.settings, page=page, current_id=current)
+                    status = "succeeded"
+                except Exception as error:
+                    reply = exception_diagnostic(error, Stage.STATE).status_text()
+                    status = "rejected"
+                self.store.finish(mid, status, reply)
         elif kind in {"help", "start", "status"}:
             if self.store.claim(mid, kind, "") == "new":
                 reply = HELP if kind != "status" else self.status_text()

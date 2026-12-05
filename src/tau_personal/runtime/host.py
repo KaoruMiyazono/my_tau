@@ -47,6 +47,10 @@ class HostSettings:
     project_extensions_enabled: bool = False
     auto_compact_enabled: bool = False
 
+    @property
+    def tau_paths(self) -> TauPaths:
+        return TauPaths(home=self.data_dir / "tau", agents_home=self.data_dir / "agents")
+
     def __post_init__(self) -> None:
         if not self.cwd.is_dir() or not self.model.strip():
             raise ValueError("Invalid coding-session settings")
@@ -75,9 +79,7 @@ class CodingSessionHost:
     def __init__(self, settings: HostSettings, provider: ModelProvider) -> None:
         self.settings = settings
         self.provider = provider
-        self.paths = TauPaths(
-            home=settings.data_dir / "tau", agents_home=settings.data_dir / "agents"
-        )
+        self.paths = settings.tau_paths
         self.manager = SessionManager(self.paths)
         self.session: CodingSession
         self._lock = asyncio.Lock()
