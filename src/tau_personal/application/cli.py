@@ -102,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
             print("开发流 Skill 已安装。" if changed else "开发流 Skill 内容相同，未重复写入。")
             print("启用 resources.skills_enabled=true 后重启；未连接模型或 Telegram。")
             return 0
+        if config.collector is not None:
+            raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.COLLECTION_PENDING))
         if not args.allow_host_tools:
             print("未启动：需显式 --allow-host-tools；cwd/trust 不是 OS 沙箱。", file=sys.stderr)
             return 2

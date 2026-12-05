@@ -1,134 +1,73 @@
-# 任务：把 tau_personal 改造成"腕表健康 agent"——工具走扩展，prompt 走配置，tau_coding 零改动
+# 新需求：采集、存储、查询分析一体化健康 Agent
 
-> 交接 prompt：把本文件全文交给执行开发的 agent。生成于 2026-12-04，
-> 文件布局/列名已从采集器源码核实；**字段单位、步数/卡路里是否为累计值并未因此得到证明**。
-> 修订：按当前 Tau 公共 API、真实隐私边界和只读健康模式执行，不为不存在的参数改核心。
+## 目标与本轮授权
 
-## 两条架构铁律（先读，违反即返工）
+本需求替代上一版“仅分析、禁止管理采集器”的产品定位。Agent 是完整应用：后台持续接收腕表数据、由既有采集器存储，LLM 按需查询和解释；**不是让 LLM 每秒触发采样**。
 
-**铁律一：一切工具能力只能走扩展注册。**
-新工具必须用 tau_coding 扩展 API 的 `register_tool`（`AgentTool` 公共契约，见 `src/tau_agent/tools.py`）注册。
-**禁止**修改或新增 `src/tau_coding/`、`src/tau_agent/` 中的任何原生工具、内部代码。
-理由：tau_coding 是上游共用核心，个人领域逻辑塞进去 = 每次升级都是合并冲突 + 污染通用层；
-扩展注册的工具与原生工具走同一契约，模型无感知，没有任何能力折扣。
-（这个需求属于"外套"，不属于"皮肤"。）
+用户已授权先停止当前 Bot、重写本文档、开始改代码。Bot 已核实身份后用 SIGINT 正常关闭。**本轮开发不启动真实采集器、不重启 Bot、不读取真实账号/设备名单/健康记录/历史、不调用付费模型。**真实接入与启动另行确认。
 
-**铁律二：一切 prompt / 人格定制只能走公共旋钮。**
-允许的手段仅有：工作区 `AGENTS.md`（纯文案）、扩展 `add_prompt_guideline`（公共注册 API）、
-`CodingSessionConfig.custom_system_prompt` / `append_system_prompt`（公共正文参数）。
-**当前 CodingSessionConfig 没有 custom_system_prompt_path 参数。** `system_prompt_file` 是 personal 自己的配置字段，由 host 只读加载 UTF-8 Markdown，再把正文传入公共 custom_system_prompt；单测断言实际正文与来源配置路径，而非伪造核心参数。
-**禁止**为改 prompt 触碰 `src/tau_coding/system_prompt.py` 的 `build_system_prompt` 或任何内部实现。
-理由：prompt 的"内容"变更永远不该变成"机制"修改；换文案只是换一个 md 文件 + 一个装配参数。
+全部实现、测试、示例、README、devnote 限于 src/tau_personal/；本文档是用户明确指定的目录外文档例外。不得改 Tau 核心、pyproject、根 tests 或采集器项目。保留其他未跟踪用户文件，不推送。
 
-**判定口诀：你要写的每一行代码都必须位于 `src/tau_personal/` 之内。
-如果发现"这个需求不改 tau_coding 就实现不了"，停下，向用户汇报重新设计——
-那说明方案错了，不是该动手的信号。**
+## 已核实的外部接口与约束
 
-例外：本交接文档本身由用户明确授权修订并纳入提交。除此以外，新增/修改代码、测试和 devnote 仍只能在 src/tau_personal/；其他未跟踪用户文档不读取/不纳入。
+仅只读查看采集器 README、app.py 与 src 源码，不 import 或执行采集器：
 
-## 使命
+- app.py 是标准库 Python CLI 入口，支持 `check --config 文件`、`run --config 文件`。check 只做本地检查，但**会在子进程内读取账号/名单**；只有实际获准启用采集后才能调用，不属于 personal 的普通 --check-config。
+- check 成功输出 JSON：configuration_valid、devices、raw_enabled、output_directory。
+- run 持续 MQTT 订阅、重连、JSON/CSV/SQLite 存储并写心跳；支持 SIGINT/SIGTERM 优雅停止；已有输出根锁。不要重新实现 MQTT 协议、解析或数据存储。
+- CLI **没有输出目录覆盖参数**。用户须准备独立采集配置，其 output_directory 与 runtime.watch_data_root 相同。personal 不自动重写/复制配置或凭证、不猜路径。启动前通过已授权子进程 check 结果核对 canonical 根路径，不一致则拒绝启动。
+- 当前阶段仅接收厂商健康上报，预检 raw_enabled 必须为 0，不主动开启 IMU/PPG。它不是腕表主动测量成功证明；设备在线/消息到达仍看真实状态。
+- 既有采集器正常存储会写 raw.sqlite3、日志和 manifest。这属于明确启用的采集子进程行为；**LLM 查询工具和主应用不读取这些数据库、账号/名单、manifest 或原始日志**。原版“源目录零写入”只适用于两个查询工具，不能错误套用于采集服务。
 
-让 tau_personal 能回答"今天心率怎么样""采集还在跑吗"这类问题，并以"日常健康助理"的人格对话。
-三个切片：两个只读查询工具（扩展注册）+ 健康人格 prompt（配置注入）。
+## 组件与权责
 
-## 开工前必读（按顺序）
-
-1. `src/tau_personal/AGENTS.md` —— 仓库红线，逐条遵守
-2. `examples/extensions/permission_gate.py` —— 扩展入口约定：模块级 `setup(tau: ExtensionAPI)`
-3. `src/tau_coding/extensions/api.py` 的 `register_tool`（约 1073 行）、`add_prompt_guideline`（约 1114 行）
-4. `src/tau_agent/tools.py` 的 `AgentTool` / `AgentToolResult` 契约
-5. `src/tau_personal/application/config.py`、`runtime/host.py` —— 配置与 CodingSessionConfig 组装方式
-6. `src/tau_coding/system_prompt.py` —— 只读，了解 prompt 分层（custom 替换主段、append 追加），**不许修改**
-
-## 两个目录的角色（不可越界）
-
-- 本仓库根目录（my_tau）：唯一可写项目。新代码只进 `src/tau_personal/`，测试只进 `src/tau_personal/tests/`
-- 用户指定的腕表采集器项目：**纯只读数据源**。禁止 import 它的任何模块、禁止读取它的 `config/`（含 MQTT 凭证）、禁止对它做任何写操作。工具只接收一个"数据根目录"路径
-
-## 数据契约（已从采集器源码核实，照此实现，不要再猜）
-
-```
-{root}/users/{user_id}/{YYYY-MM-DD}/health/{HH}.csv   # 按本地小时分文件
-{root}/users/{user_id}/{YYYY-MM-DD}/raw.sqlite3       # 本任务禁止访问
-{root}/state/{user_id}.json                            # 每设备采集状态
-{root}/state/process.json                              # 主进程心跳
+```text
+CLI 主应用（授权、进程锁、服务生命周期）
+├── ManagedCollector：check → 校验 → run → 监督 → 优雅退出
+│   └── 外部采集器子进程：MQTT → 本地存储/心跳
+└── Telegram → 单 owner Worker → 原生 CodingSession
+    └── ExtensionAPI 注册 watch_status / health_summary（仍只读）
 ```
 
-health CSV 列 = `message_id,user_id,mac,verification,received_utc,received_local,run_id,topic,retained,dup,qos,device_time_raw,`
-+ 19 个指标列（顺序）：`heart,spo2,step,calorie,battery,isWear,celsius,celsius_raw,systolic,diastolic,rri,hrv,stress,fatigue,stress_res,adj_ability,csq,band,net_mode`
-+ `valid_fields`（JSON 字符串，标记 heart/spo2/step 是否有效）。
+不改 Tau CodingSession/Agent 的公共职责，不给模型 bash/write/edit 或任意进程控制工具。当前阶段不新增 Telegram 启停命令；应用启动/关闭管理采集服务，/cancel 只取消模型请求，不停止采集。LLM 空闲时采集照常进行。采集器异常退出使应用故障退出并清理，不后台自动重启/重放，不把故障伪装成继续实时采集。
 
-编码：统一 `utf-8-sig` 读（首写带 BOM、追加不带）。采集器可能运行中追加：容忍末尾残缺行，解析失败跳过。
+## 配置与权限
 
-state JSON 关键字段：`state,updated_utc,messages,connections,connection_attempts,error,error_type`。
-process.json 关键字段：`state,heartbeat_utc,pid,enabled_users,stop_reason`。
+新增可选 `[collector]`：enabled（默认 false）、entrypoint、config_file。路径相对 personal 私有 TOML 解析。enabled=true 时必须有显式 watch_data_root、有效入口/配置路径；Agent 状态目录与采集数据根互不包含。
 
-## 切片 A：配置 + 扩展骨架 + `watch_status`
+- 普通 `--check-config` 仅检查 personal 结构、显式健康 Markdown 和路径元数据，不调用外部 CLI，不读采集配置/账号，不联网、不落盘。
+- 真正启动采集必须同时 enabled=true 与显式 `--allow-collection`，并保留现有 --allow-host-tools。缺任一授权在启动客户机/子进程/建状态之前拒绝，不能静默变为只读助手。
+- 只执行固定 argv 的可信入口：使用项目 Python、不走 shell，禁止把任意命令或凭证作为工具参数/argv。可信外部程序仍有宿主权限，不是 OS 沙箱。
+- check stdout 有严格长度/时间界限，仅在内存验证规定字段，stderr 丢弃；不打印/转发原文。run stdout/stderr 不进入模型或 Telegram；采集器自身日志由其管理。
+- 子进程内才使用用户另行授权的账号/名单；主应用不 import 采集器，不复制凭证。设备/参与者和 MQTT 账号须有合法授权。旧私有配置本轮不自动启用 collector。
 
-- `HostSettings` 新增可选 `watch_data_root`、`system_prompt_file`，从新方案显式私有配置的 `[runtime]` 同名字段读取，相对路径跟随现行 config.py；不改真实私有配置。
-- 只要启用其中一个健康字段即进入健康模式，公共 `allowed_tool_names` **只允许 watch_status、health_summary**，禁用原生 read/write/edit/bash 等旁路。未配置健康字段时旧 coding 行为不变；这不是 OS 沙箱，可信扩展仍有宿主权限。
-- host 在原生扩展加载期间临时设置 `TAU_PERSONAL_WATCH_DATA_ROOT`，setup 捕获该次根目录，加载结束/失败/取消后恢复原环境；同一事件循环的 prepare 必须串行，避免多 Host 串根。
-- watch_tools.py 经公共 extension_paths 显式传入；使用原生扩展加载，不暗开用户/项目扩展目录。原生显式 extra_paths 可加载而无需把 include_resource_dirs 一并打开，保留用户现有外部扩展开关。
-- 新建 `src/tau_personal/extensions/watch_tools.py`：模块级 `setup(tau: ExtensionAPI)`
-- 工具 `watch_status`（无参数）：读 process.json + 各 state/{uid}.json，输出白名单状态、心跳距今分钟数、每设备 state/messages/最近更新；文件缺失时明确说“当前没有采集进程或尚无数据”。不输出 error/error_type/stop_reason 正文、MAC、topic、凭证或路径。
-- 心跳只是状态证据，不用 PID 探测/发送信号；过期、未来时间、缺失/坏 JSON 都不能声称进程确定存活。数据根与 Agent 自己的状态目录必须互不包含，避免会话/日志写入只读源。
+## 生命周期安全
 
-## 切片 B：`health_summary`
+- 仅管理本应用实际创建并持有句柄的子进程，不按磁盘 PID 杀进程，不运行全局 stop 命令，不停止他人的采集器。
+- 预检失败、根不一致、raw_enabled 非零、异常退出或取消均给固定中文诊断；不回显路径、账号、原始错误/输出。
+- 子进程创建中的取消也必须收回句柄并清理；读 stdout 不可无限等待/增长。
+- 正常退出/应用启动失败/取消时发送 SIGINT 等待自己拥有的进程；超过正常等待时间提示仍在等待，**不强杀、不释放应用锁后悄悄遗留采集进程**。不合作的子进程可能使关机等待延长，明示限制。
+- POSIX 先实现；CLI SIGTERM 也走清理，采集器服务不依赖 LLM 请求任务。OS 强制杀父进程/断电不在优雅退出保证内；没有跨设备全局单采集器保证，避免另一个主机/不同输出根采集同设备。
+- 运行中采集与查询共用根，不复制/迁移原始数据。空目录不是采集已接通，进程启动不是收到样本证明。
 
-- 参数：`date`（必填，"YYYY-MM-DD"）、`user_id`（可选；缺省时若数据根下只有一个用户目录就用它，多个则列出让模型追问）
-- 读 `users/{uid}/{date}/health/*.csv`（按小时排序）聚合输出：
-  - 心率/血氧：有效样本数、min/avg/max（heart/spo2/step 只聚合 valid_fields 标记有效的行）
-  - 步数/卡路里：**该日上报值之和**（step 只用 valid_fields.step=true 的行）。明确标注不是经协议核实的真实日总量；累计值/重复 MQTT 上报会重复计数，不擅自求差、重置或去重
-  - 压力/HRV/体温/血压：avg 与 min/max
-  - 电量：最后一条值 + 对应 received_local
-  - 数据时间范围：最早与最晚 received_local
-- 输出紧凑中文文本。heart 用次/分、spo2 用 %、step 用步、celsius 用 ℃、battery 用 %；calorie/HRV/stress/血压未核实的单位标为“原始上报单位”，不自行猜测/换算。无数据返回“该日期无采集数据”。
-- 严格校验 ISO 日期和安全 user_id，拒绝越界/符号链接；只打开指定布局内 JSON 和小时 CSV，绝不访问 raw.sqlite3 或 config。数值须有限，valid_fields 仅接受 JSON true；坏/残缺行跳过并提示数据质量。扫描设合理上限，超限必须说明未生成全量汇总，不静默截断。
+## 既有健康工具和人格
 
-## 切片 C：健康人格 prompt（走配置，零 tau_coding 改动）
+保留 watch_status 无参数、health_summary(date 必填、user_id 可选) 的 ExtensionAPI 注册与 CSV/JSON 合成数据测试，不改成原生工具；数据布局与现有 README 一致。
 
-- 新文件 `src/tau_personal/prompts/health_agent.md`，文案必须包含：
-  1. 身份：日常健康助理，数据来自腕表采集器，用中文对话
-  2. 边界：不提供诊断与用药建议；紧急情况提示就医；不确定就说不确定
-  3. 数据主权：原始文件只读本地，不主动上传原始文件；**工具摘要会进入当前模型上下文，远程模型服务可能收到，Telegram 也会收到回答**。不能承诺“不外传/绝对私密”；本地模型可减少第三方模型传输，但 Telegram 和本地会话记录仍需说明。调用前不隐藏这个边界
-  4. 工具习惯：回答"今天状态"类问题先调 `watch_status` 确认采集正常，再调 `health_summary`
-- host 只读加载显式 system_prompt_file（非空 UTF-8 Markdown），组装 CodingSessionConfig 时传 `custom_system_prompt=文件正文`；不传不存在的 custom_system_prompt_path。
-- 单测：捕获 prepare_coding_session 配置，断言公共 custom_system_prompt 的正文正确、HostSettings 来源路径正确；坏文件友好拒绝。
-- **注意**：custom 替换默认编码主段（不是抹掉原生日期/cwd/显式上下文等所有附加段），默认主段里的编码纪律不再自动提供，文案里的工具习惯必须自足。
-  若后续实测工具调用行为变差，备选退路是改用 `append_system_prompt`（保留编码主段）；
-  在 devnote 里记录这个取舍。
-- devnote 附一份"健康工作区 AGENTS.md"建议草稿（用户后续自行放置，不在本任务内安装）
+查询工具仍只读，不读凭证/config/raw.sqlite3，不探测或控制采集器 PID。心率/血氧/step 用 valid_fields=true；步数/卡路里仍只给上报值之和，累计/重复可能放大；未知单位不猜测。缺失、读取失败、全无效不混淆。
 
-## 通用实现要求
+system_prompt_file 由 personal 加载正文后传真实公共 custom_system_prompt，默认编码主段替换，原生日期/cwd/显式附加上下文仍存在。人格应称“采集与分析应用的对话层”：后台采集由显式启用的应用服务负责，不再笼统说本 Agent 不采集；没有运行证据时也不能说已采集。不得把 LLM 自己的两个只读工具权限与后台服务混为一谈。
 
-- 工具内部：`pathlib` + `csv` + `json`，只读打开；聚合逻辑放纯函数（输入 Path、输出 str）；异步 execute 用 `asyncio.to_thread` 包文件读取
-- 对数据目录零写入；未设置 `TAU_PERSONAL_WATCH_DATA_ROOT` 时工具返回友好中文提示；错误一律转一句中文说明，不打印 traceback
-- `AgentTool.description` 用中文写清何时调用
+不诊断/用药，不确定直说，紧急症状优先就医。当日查询先状态再汇总，多用户追问。原始记录本地存储不等于不外传：摘要/用户消息可能进入当前模型、Telegram、本地会话/日志。首次摘要查询知情提示只是模型指引，不是硬隐私同意协议；后台采集授权与摘要外发授权也不是同一件事。
 
-## 工作流（严格遵守 src/tau_personal/AGENTS.md）
+## 切片与验收
 
-三个切片三个独立 commit，每切片：先给简短计划 → 最小实现 → 测试 → 完整 git diff 自查
-（确认除本交接文档修订外，tau_personal 之外零改动）→ devnote 写入 src/tau_personal/dev-notes/。
+每片先简短计划 → 最小实现 → 离线测试 → 完整 diff 自查 → personal devnote → 单独本地 commit。
 
-## 测试（全部离线）
+1. R1：本文档、配置契约、固定安全诊断、显式关闭/启用前置条件与离线测试；记录旧 Bot 已正常停止。中间版本启用 collector 不能被静默忽略。
+2. R2：受管理子进程、预检边界/根匹配/raw 禁用、正常/异常/取消/慢退出监督。只用临时合成 Python 子进程，不 import 或执行真实采集器。
+3. R3：接入 CLI 应用生命周期/独立持续采集、SIGTERM、人格/README/示例、FakeProvider/Mock Telegram + 假采集器端到端，完整回归。
 
-- `tmp_path` 造合成数据树：正常行、valid_fields 无效行、残缺末行、BOM 头、空目录、坏 JSON、多用户目录
-- 断言：聚合数值正确；无数据/未配置/坏数据的文案；对数据目录零写入（前后 diff 为空）；
-  扩展 setup 可被加载且注册了两个工具；切片 C 的参数传递正确
-- 跑法：`PYTHONPATH=src uv run pytest src/tau_personal/tests`（必须显式路径，根 testpaths 仍是 tests）
-- 既有全量测试无回归；新文件过 mypy strict 与 ruff
+验收包括：默认行为兼容；缺许可零子进程/网络/状态写入；正确 argv/no shell；预检输出/时间限制；根不匹配/坏数据/非零退出/raw 启用拒绝；空闲持续采集、查询线程读新 CSV；用户请求取消不停止采集；应用故障/停止收回自己的子进程；其他进程不被触碰；日志/诊断无凭证/路径/原始输出；已有 200 个 personal 测试无回归，strict mypy/Ruff 和 UTC 全仓回归通过。
 
-## 明确不做（越界即失败）
-
-- **不以任何理由修改 `src/tau_coding/`、`src/tau_agent/`——包括为了加工具、为了改 prompt**
-- 不做 run/stop/重启采集器的工具（agent 只有眼睛，没有手）
-- 不访问 raw.sqlite3、不读采集器 config/account、不 import 采集器代码
-- 不改 Telegram 通道行为
-
-## 验收标准
-
-1. 三个切片各自有 commit 与 devnote
-2. `PYTHONPATH=src uv run pytest src/tau_personal/tests` 全绿
-3. git diff 中除用户点名的本交接文档外，没有 tau_personal 目录外改动；tau_coding/tau_agent/tau_ai 全部零改动，Telegram 通道代码/行为不变
-4. 离线端到端用 FakeProvider + 真实 CodingSession 验证人格正文和工具链；不要臆造 personal CLI 没有的 print 模式。真实 Telegram/模型验收仅在单独获授权后做，不能把离线通过当作真实模型/医疗可靠性证明。
-5. 首次查询的隐私说明/追问属于人格指引，不是通道层硬拦截；不得宣称已实现或验证了强制隐私同意协议，已发出的用户消息仍可能进入模型。
+开发完成默认保持真实 Bot/采集器关闭。真实配置、输出根、账号/名单合法授权和服务启动另行由用户明确确认，不能把离线通过说成真实 MQTT/医疗/隐私生产验收。

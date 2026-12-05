@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tau_personal.runtime.collector_settings import CollectorSettings
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.host import HostSettings
@@ -27,6 +28,7 @@ class Config:
     chat_id: int
     base_url: str = field(repr=False)
     host: HostSettings
+    collector: CollectorSettings | None = None
 
 
 def load_config(path: Path) -> Config:
@@ -44,6 +46,7 @@ def load_config(path: Path) -> Config:
         "telegram": {"token", "user_id", "chat_id"},
         "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
         "runtime": {"cwd", "data_dir", "watch_data_root", "system_prompt_file"},
+        "collector": {"enabled", "entrypoint", "config_file"},
         "resources": {
             "trust_project",
             "skills_enabled",
@@ -169,6 +172,26 @@ def load_config(path: Path) -> Config:
         watch_data_root=watch,
         system_prompt_file=prompt,
     )
+    collection = data.get("collector", {})
+    enabled = collection.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ConfigError("collector.enabled", Reason.INVALID)
+    collector = None
+    # Validate declared path types even while disabled, without reading target files.
+    paths = {
+        key: location(text("collector", key), f"collector.{key}")
+        for key in ("entrypoint", "config_file")
+        if key in collection
+    }
+    if enabled:
+        if watch is None:
+            raise ConfigError("runtime.watch_data_root", Reason.EMPTY)
+        for key in ("entrypoint", "config_file"):
+            if key not in paths:
+                raise ConfigError(f"collector.{key}", Reason.EMPTY)
+            if not paths[key].is_file():
+                raise ConfigError(f"collector.{key}", Reason.READ)
+        collector = CollectorSettings(paths["entrypoint"], paths["config_file"], watch)
     token = text("telegram", "token")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
         raise ConfigError("telegram.token", Reason.INVALID)
@@ -179,4 +202,5 @@ def load_config(path: Path) -> Config:
         integer("telegram", "chat_id", maximum=2**52 - 1),
         url,
         settings,
+        collector,
     )

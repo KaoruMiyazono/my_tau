@@ -20,6 +20,7 @@ class Stage(StrEnum):
     STATE = "渠道状态库"
     POLLING = "Telegram 轮询"
     DELIVERY = "Telegram 发送"
+    COLLECTION = "后台腕表采集"
     SESSION = "原生会话准备/操作"
     MODEL = "模型调用"
     COMPACTION = "原生压缩"
@@ -59,6 +60,12 @@ class Reason(StrEnum):
     BINDING = "Bot/owner/chat/cwd 绑定不同，不能混用状态目录"
     MISSING_SESSION = "已索引原生会话文件缺失，未偷偷新建替代"
     SESSION_TARGET = "会话编号不存在、已移除或不属于当前 Bot/工作目录，未切换"
+    COLLECTION_PERMISSION = "采集未获得显式 --allow-collection 授权，未启动"
+    COLLECTION_CHECK = "采集器预检失败或返回格式无效，未启动采集"
+    COLLECTION_ROOT = "采集输出根与健康查询根不一致，未启动采集"
+    COLLECTION_RAW = "当前仅允许健康结果采集，原始信号开关必须全部关闭"
+    COLLECTION_EXIT = "采集子进程意外退出，停止应用且未自动重启"
+    COLLECTION_PENDING = "采集管理尚未装配，未静默降级启动"
 
 
 CONFIG_FIELDS = frozenset(
@@ -67,6 +74,10 @@ CONFIG_FIELDS = frozenset(
         "model",
         "runtime",
         "resources",
+        "collector",
+        "collector.enabled",
+        "collector.entrypoint",
+        "collector.config_file",
         "telegram.token",
         "telegram.user_id",
         "telegram.chat_id",
