@@ -6,10 +6,20 @@ import pytest
 
 from tau_ai import FakeProvider
 from tau_coding.session_manager import SessionManager
+from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime import session_listing
-from tau_personal.runtime.session_listing import SESSIONS_PER_PAGE, list_sessions_text
+from tau_personal.runtime.session_listing import SESSIONS_PER_PAGE
+from tau_personal.runtime.session_listing import list_sessions_text as native_list
 from tau_personal.tests.test_frontend import idle, opened, update
 from tau_personal.tests.test_host import done, settings
+
+
+def list_sessions_text(config, **kwargs):
+    state = ChannelStore(config.data_dir / "list-test.sqlite3", binding=(123, 7, 7, "work"))
+    try:
+        return native_list(config, numbers_for=state.session_numbers, **kwargs)
+    finally:
+        state.aclose()
 
 
 def indexed(config, count):
@@ -58,9 +68,10 @@ def test_native_index_pagination_covers_every_record_without_transcript_reads(tm
     # Native create/index APIs do not require transcript bodies: list must work without them.
     assert all(not record.path.exists() for record in records)
     replies = [list_sessions_text(config, page=p, current_id=records[-1].id) for p in (1, 2, 3)]
-    ids = [re.findall(r"\b[0-9a-f]{32}\b", reply) for reply in replies]
+    ids = [re.findall(r"#([0-9]+)", reply) for reply in replies]
     assert [len(part) for part in ids] == [SESSIONS_PER_PAGE, SESSIONS_PER_PAGE, 3]
-    assert set(sum(ids, [])) == {r.id for r in records}
+    assert set(sum(ids, [])) == {str(i) for i in range(1, 24)}
+    assert all(r.id not in "".join(replies) for r in records)
     assert len(sum(ids, [])) == 23 and "当前" in replies[0]
     assert "下一页：/session 2" in replies[0] and "上一页：/session 2" in replies[2]
     assert all(len(reply.encode("utf-16-le")) // 2 < 3500 for reply in replies)
@@ -79,8 +90,8 @@ def test_list_includes_archived_but_not_other_workspace_or_arbitrary_alias(tmp_p
         cwd=config.cwd, model="SECRET_MODEL", session_id="SECRET_PRIVATE_ALIAS"
     )
     text = list_sessions_text(config, current_id=records[1].id)
-    assert records[0].id in text and records[1].id in text and foreign.id not in text
-    assert "归档" in text and "共 3 个" in text and "原生自定义 ID（未展示）" in text
+    assert "#1" in text and "#2" in text and foreign.id not in text
+    assert "归档" in text and "共 3 个" in text and "#3" in text
     assert custom.id not in text and "SECRET" not in text
 
 
@@ -100,7 +111,8 @@ async def test_session_list_reflects_real_native_new_sessions_and_current_id(tmp
         before = tuple(app.worker.host.session.state.entries)
         await app.handle(update(4, "/session@test_bot"))
         text = final_text(app, 4)
-        assert first in text and second in text and f"{second} [当前" in text
+        assert first not in text and second not in text and "#2 [当前" in text
+        assert "#1" in text
         assert len(provider.calls) == 2 and tuple(app.worker.host.session.state.entries) == before
     finally:
         await app.aclose()
@@ -142,7 +154,7 @@ async def test_session_list_is_available_during_active_native_request(tmp_path):
         active = app.worker.active
         await app.handle(update(2, "/session"))
         assert app.worker.active is active and not active.done()
-        assert app.worker.host.session.session_id in final_text(app, 2)
+        assert "#1 [当前" in final_text(app, 2)
         assert len(provider.calls) == 1
         await app.handle(update(3, "/cancel"))
         await idle(app)

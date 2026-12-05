@@ -34,6 +34,9 @@ class ChannelStore:
                 CREATE TABLE IF NOT EXISTS requests(
                     id INTEGER PRIMARY KEY,digest TEXT NOT NULL,
                     kind TEXT NOT NULL,status TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_numbers(
+                    number INTEGER PRIMARY KEY AUTOINCREMENT,
+                    native_id TEXT NOT NULL UNIQUE);
                 CREATE TABLE IF NOT EXISTS outbox(
                     id INTEGER PRIMARY KEY,group_key TEXT NOT NULL,part INTEGER NOT NULL,
                     text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',
@@ -79,6 +82,45 @@ class ChannelStore:
             return "duplicate" if row[0] == digest else "conflict"
         self.db.execute("INSERT INTO requests VALUES(?,?,?,'accepted')", (message_id, digest, kind))
         return "new"
+
+    def session_numbers(self, native_ids: list[str]) -> dict[str, int]:
+        self._transaction(
+            [
+                (
+                    "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM session_numbers WHERE native_id=?)",
+                    (native_id, native_id),
+                )
+                for native_id in native_ids
+            ]
+        )
+        return {
+            str(native_id): int(number)
+            for native_id, number in self.db.execute("SELECT native_id,number FROM session_numbers")
+        }
+
+    def native_session(self, number: int) -> str | None:
+        row = self.db.execute(
+            "SELECT native_id FROM session_numbers WHERE number=?", (number,)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    @property
+    def current_session(self) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key='current_session'").fetchone()
+        return str(row[0]) if row else None
+
+    def remember_session(self, native_id: str) -> None:
+        self._transaction(
+            [
+                (
+                    "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM session_numbers WHERE native_id=?)",
+                    (native_id, native_id),
+                ),
+                ("INSERT OR REPLACE INTO meta VALUES('current_session',?)", (native_id,)),
+            ]
+        )
 
     def queue(self, key: str, text: str) -> None:
         self._transaction(self._delivery_statements(key, text))

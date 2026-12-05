@@ -58,6 +58,7 @@ class Reason(StrEnum):
     LEGACY = "检测到旧版状态，请使用独立新目录"
     BINDING = "Bot/owner/chat/cwd 绑定不同，不能混用状态目录"
     MISSING_SESSION = "已索引原生会话文件缺失，未偷偷新建替代"
+    SESSION_TARGET = "会话编号不存在、已移除或不属于当前 Bot/工作目录，未切换"
 
 
 CONFIG_FIELDS = frozenset(

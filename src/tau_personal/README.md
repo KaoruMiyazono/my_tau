@@ -86,11 +86,17 @@ Telegram 用法：`/skill:development-workflow 任务描述`（也支持自己�
 
 - `/session`：第 1 页；`/session 2`：第 2 页。每页 10 条，提供上一页/下一页提示；自己的 Bot suffix 也可用。
 - 复用 `SessionManager.list_sessions/list_archived_sessions`，只列本 Bot 独立 Tau 资源根 + 当前绑定工作目录的已索引会话，包含归档和空会话。不自动扫描旧 Harness、全局 ~/.tau、其他 cwd、未索引 transcript 或已删除的索引记录。
-- 显示原生 UUID、UTC 更新时间和当前/归档标记，不显示标题、模型私有别名、文件路径或对话片段。原生非 UUID 自定义 ID 用固定标签代替。
+- 显示固定短数字编号（如 #1）、UTC 更新时间和当前/归档标记，不展示内部原生 ID、模型别名、文件路径或对话片段。编号存在本 Bot 渠道 SQLite，不随排序/重启改变，不是哈希，不改名或搬移原生文件。
 - 尚未打开 Host 时也能查列表；运行中也能只读查询，不排 Agent 队列、不调用模型、不修改当前会话。分页是实时索引视图，若同时新建/更新会话，排序可能变化，不是冻结导出。
-- 这一步只做列表，不接收会话 ID 作为切换参数，不恢复/删除任何会话。索引查询错误只回安全诊断；不把旧历史导入新方案。
+- `/resume 1` 将编号解析成内部原生 ID，与普通请求/new/compact 共用 FIFO，先等待当前操作收尾。恢复继续使用当前显式配置的模型/凭证，不重放历史模型/工具，不改变 cwd；归档目标通过原生 API 取消归档。不存在/缺失/越界目标拒绝并保留当前会话；删除尚不支持。
 
-## 最新验证（S10–S11）
+## 恢复与路由边界
+
+渠道库只新增固定编号映射与已确认当前会话指针，不复制 native 索引或原文。重启按该指针恢复，而不是误用最近更新的其他会话；切换刚完成便取消也会保存已确认 owner。原生采用与渠道指针不是跨库原子事务，指针写失败会停止 owner，不自动重试，重启使用最后确认的路由。不要删除/复制渠道库来期待保留同一套短编号。
+
+S12 的编号/恢复实现与故障验证见 [记录](dev-notes/012-short-session-resume.md)；会话概览在后续切片补充，不为命名启用额外模型调用。
+
+## S10–S11 验证（历史结果）
 
 内部累计 **123 passed**，native session/Skills/SessionManager/extensions/tool-turn 联合 **519 passed**（`-W error`）。全量 **2370 passed / 2 skipped**；native mypy 125、personal strict mypy 17 source files；目标 Ruff/format/diff 通过。实现与验收见 [S10](dev-notes/010-development-workflow-skill.md)、[S11](dev-notes/011-native-session-listing.md)。没有修改真实配置、安装实际 Skill 或读取真实历史；由用户显式安装、启用和重启。
 

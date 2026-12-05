@@ -30,7 +30,7 @@ from tau_personal.runtime.diagnostics import (
 )
 from tau_personal.runtime.progress import Progress, native_progress
 
-Operation = Literal["prompt", "compact", "new"]
+Operation = Literal["prompt", "compact", "new", "resume"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,19 +86,42 @@ class CodingSessionHost:
         self._closed = False
 
     @classmethod
-    async def open(cls, settings: HostSettings, provider: ModelProvider) -> CodingSessionHost:
+    async def open(
+        cls, settings: HostSettings, provider: ModelProvider, *, session_id: str | None = None
+    ) -> CodingSessionHost:
         host = cls(settings, provider)
-        host.session = await host._prepare(fresh=False)
+        host.session = await host._prepare(fresh=False, session_id=session_id)
         return host
 
-    async def _prepare(self, *, fresh: bool) -> CodingSession:
+    async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
-        record = None if fresh else self.manager.latest_session_for_cwd(settings.cwd)
+        archived = False
+        if session_id is not None:
+            record = self.manager.get_session(session_id, cwd=settings.cwd)
+            if record is None:
+                record = next(
+                    (
+                        r
+                        for r in self.manager.list_archived_sessions(cwd=settings.cwd)
+                        if r.id == session_id
+                    ),
+                    None,
+                )
+                archived = record is not None
+            if record is None or record.cwd.resolve() != settings.cwd.resolve():
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET))
+        else:
+            record = None if fresh else self.manager.latest_session_for_cwd(settings.cwd)
         created = record is None
         if record is None:
             record = self.manager.prepare_session(
                 cwd=settings.cwd, model=settings.model, provider_name="personal", title="Telegram"
             )
+        elif (
+            record.cwd.resolve() != settings.cwd.resolve()
+            or not record.path.resolve().is_relative_to(self.paths.sessions_dir.resolve())
+        ):
+            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET))
         elif not record.path.is_file():
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.MISSING_SESSION))
         metadata = OpenAICompatibleProviderConfig(
@@ -147,8 +170,11 @@ class CodingSessionHost:
         try:
             if created:
                 self.manager.index_session(record)
-            # Fixed title suppresses native auto-naming model calls, including old untitled data.
-            await session.set_session_name("Telegram")
+            if archived and not self.manager.unarchive_session(record.id):
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.SESSION_TARGET))
+            # Preserve user/native titles; only untitled sessions need a non-model fallback.
+            if not record.title:
+                await session.set_session_name("Telegram")
             session.extension_runtime.set_ui_bridge(NullUiBridge())
             await session.emit_pending_session_start()
         except BaseException:
@@ -166,6 +192,18 @@ class CodingSessionHost:
         if self._closed or self._lock.locked():
             raise RuntimeError("CodingSession owner is closed or busy")
         async with self._lock:
+            if operation == "resume":
+                if self.session.session_id == text:
+                    return RunResult(True, "已经在该会话，无需重复切换。")
+                try:
+                    candidate = await self._prepare(fresh=False, session_id=text)
+                except SafeFailure as error:
+                    if error.diagnostic.reason in {Reason.SESSION_TARGET, Reason.MISSING_SESSION}:
+                        return RunResult(False, "未切换，会话保持不变。", error.diagnostic)
+                    raise
+                previous, self.session = self.session, candidate
+                await previous.aclose()
+                return RunResult(True, "已恢复所选原生会话；未重新运行历史模型/工具。")
             if operation == "new":
                 candidate = await self._prepare(fresh=True)
                 previous, self.session = self.session, candidate

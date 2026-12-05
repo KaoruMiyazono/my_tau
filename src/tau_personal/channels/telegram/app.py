@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -25,9 +26,9 @@ from tau_personal.runtime.worker import Worker
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
-    "/session [页码]：原生会话列表（包含归档，不切换/删除）。\n"
+    "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
-    "new/compact 与普通请求共用队列；cancel 只取消当前任务，不清空队列。\n"
+    "new/compact/resume 与普通请求共用队列；cancel 只取消当前任务，不清空队列。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
 
@@ -57,10 +58,17 @@ class Application:
         self.poller: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.factory = factory or self._open_host
+        self.resume_factory = self._resume_host if factory is None else None
         self.last_delivery: TelegramError | None = None
 
     async def _open_host(self) -> CodingSessionHost:
-        return await CodingSessionHost.open(self.settings, self.provider)
+        assert self.store is not None
+        return await CodingSessionHost.open(
+            self.settings, self.provider, session_id=self.store.current_session
+        )
+
+    async def _resume_host(self, native_id: str) -> CodingSessionHost:
+        return await CodingSessionHost.open(self.settings, self.provider, session_id=native_id)
 
     # Open a new coding session host.
     async def start(self) -> None:
@@ -83,7 +91,7 @@ class Application:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         try:
             self.store.recover()
-            self.worker = Worker(self.store, self.factory)
+            self.worker = Worker(self.store, self.factory, resume_factory=self.resume_factory)
             self.worker.start()
             self.sender = asyncio.create_task(self._send_loop(), name="personal-telegram-sender")
         except BaseException as error:
@@ -136,14 +144,18 @@ class Application:
                 not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
             ):
                 page = int(args[0]) if args else 1
+            elif kind == "resume" and args and re.fullmatch(r"[1-9][0-9]{0,8}", args[0].strip()):
+                text = args[0].strip()
             elif kind == "skill:development-workflow" and args and args[0].strip():
                 kind = "prompt"
                 text = "/skill:development-workflow " + args[0].strip()
             elif args or kind not in {"start", "help", "status", "cancel", "new", "compact"}:
                 if self.store.claim(mid, "unsupported", text) == "new":
                     reply = (
-                        "用法：/session 或 /session 正整数页码；不支持切换/删除参数。"
+                        "用法：/session 或 /session 正整数页码；用 /resume 编号恢复。"
                         if kind == "session"
+                        else "用法：/resume 正整数编号；先用 /session 查看。"
+                        if kind == "resume"
                         else "不支持此命令/参数；用 /help 查看。"
                     )
                     self.store.finish(mid, "rejected", reply)
@@ -161,8 +173,15 @@ class Application:
                         if self.worker.host is not None
                         else None
                     )
-                    reply = list_sessions_text(self.settings, page=page, current_id=current)
+                    reply = list_sessions_text(
+                        self.settings,
+                        numbers_for=self.store.session_numbers,
+                        page=page,
+                        current_id=current,
+                    )
                     status = "succeeded"
+                except sqlite3.Error as error:
+                    raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
                 except Exception as error:
                     reply = exception_diagnostic(error, Stage.STATE).status_text()
                     status = "rejected"
@@ -173,8 +192,10 @@ class Application:
                 self.store.finish(mid, "succeeded", reply)
         elif kind == "cancel":
             self.worker.cancel(mid)
-        elif kind in {"prompt", "compact", "new"}:
-            self.worker.submit(mid, cast(Operation, kind), text if kind == "prompt" else "")
+        elif kind in {"prompt", "compact", "new", "resume"}:
+            self.worker.submit(
+                mid, cast(Operation, kind), text if kind in {"prompt", "resume"} else ""
+            )
         self.store.advance(uid)
 
     def status_text(self) -> str:

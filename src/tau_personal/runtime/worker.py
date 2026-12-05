@@ -34,6 +34,7 @@ class Worker:
         *,
         capacity: int = 8,
         timeout: float = 180,
+        resume_factory: Callable[[str], Awaitable[CodingSessionHost]] | None = None,
     ) -> None:
         if (
             type(capacity) is not int
@@ -44,6 +45,7 @@ class Worker:
         ):
             raise ValueError("Worker requires a positive finite timeout and bounded capacity")
         self.store, self.factory = store, factory
+        self.resume_factory = resume_factory
         self.queue: asyncio.Queue[Job] = asyncio.Queue(maxsize=capacity)
         self.timeout = timeout
         self.host: CodingSessionHost | None = None
@@ -70,6 +72,11 @@ class Worker:
             return
         if self.queue.full():
             self.store.finish(mid, "rejected", "等待队列已满；本次未执行。")
+            return
+        if kind == "resume" and not (
+            text.isascii() and text.isdecimal() and len(text) <= 9 and int(text) > 0
+        ):
+            self.store.finish(mid, "rejected", "用法：/resume 正整数编号；先用 /session 查看。")
             return
         if kind == "prompt" and (not text.strip() or len(text) > 16000):
             self.store.finish(mid, "rejected", "输入为空或超过 16000 字符；本次未执行。")
@@ -107,15 +114,58 @@ class Worker:
         self._progress_seen.add(progress)
         self._progress_count += 1
 
+    def _remember_session(self) -> None:
+        if self.host is None:
+            return
+        native_id = self.host.session.session_id
+        if native_id is None:
+            raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
+        try:
+            self.store.remember_session(native_id)
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
+
     async def _execute(self, job: Job) -> RunResult:
         self._report(job, Progress(ProgressKind.STARTED))
+        target = self.store.native_session(int(job.text)) if job.kind == "resume" else None
+        if job.kind == "resume" and target is None:
+            return RunResult(
+                False,
+                "未切换；请用 /session 查看固定编号。",
+                Diagnostic(Stage.SESSION, Reason.SESSION_TARGET),
+            )
+        direct = self.host is None and target is not None and self.resume_factory is not None
         if self.host is None:
-            self.host = await self.factory()
+            try:
+                self.host = (
+                    await self.resume_factory(target)
+                    if direct and self.resume_factory is not None and target is not None
+                    else await self.factory()
+                )
+            except SafeFailure as error:
+                if job.kind == "resume" and error.diagnostic.reason in {
+                    Reason.SESSION_TARGET,
+                    Reason.MISSING_SESSION,
+                }:
+                    return RunResult(False, "未切换，会话保持不变。", error.diagnostic)
+                raise
+            self._remember_session()
+        if direct:
+            return RunResult(True, f"已恢复会话 #{job.text}；未重新运行历史模型/工具。")
         if job.kind == "compact":
             self._report(job, Progress(ProgressKind.COMPACTION))
-        return await self.host.execute(
-            job.kind, job.text, on_progress=lambda event: self._report(job, event)
-        )
+        try:
+            result = await self.host.execute(
+                job.kind,
+                target if target is not None else job.text,
+                on_progress=lambda event: self._report(job, event),
+            )
+            if job.kind == "resume" and result.ok:
+                return RunResult(True, f"会话 #{job.text}：" + result.text)
+            return result
+        finally:
+            # Cancellation may arrive after native adoption; retain the confirmed current owner.
+            self._remember_session()
 
     async def _drain_active(self) -> None:
         task = self.active
