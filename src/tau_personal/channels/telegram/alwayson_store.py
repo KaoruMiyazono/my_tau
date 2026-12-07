@@ -104,6 +104,8 @@ class EventRow:
             self.source == "telegram"
             and self.kind == "prompt"
             and isinstance(text, str)
+            and bool(text.strip())
+            and len(text) <= 16000
             and not text.lstrip().startswith("/")
             and self.payload.get("batchable", True) is True
         )
@@ -237,12 +239,16 @@ class AlwaysOnStore:
             )
 
     def claim_batchable_prompts(
-        self, session_mode: SessionMode, *, limit: int = 8
+        self, session_mode: SessionMode, *, limit: int = 8, remaining_chars: int | None = None
     ) -> list[EventRow]:
         """Claim a bounded contiguous prefix; commands and other modes are barriers."""
         _mode(session_mode)
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError("Invalid batch bound")
+        if remaining_chars is not None and (
+            type(remaining_chars) is not int or not 0 <= remaining_chars <= 16000
+        ):
+            raise ValueError("Invalid remaining batch budget")
         with self._atomic():
             rows = self.db.execute(
                 "SELECT * FROM events WHERE status='pending' ORDER BY id LIMIT ?", (limit,)
@@ -252,6 +258,11 @@ class AlwaysOnStore:
                 event = _event(row)
                 if event.session_mode != session_mode or not event.batchable:
                     break
+                cost = len(str(event.payload["text"])) + 2
+                if remaining_chars is not None:
+                    if cost > remaining_chars:
+                        break
+                    remaining_chars -= cost
                 self.db.execute(
                     "UPDATE events SET status='claimed' WHERE id=? AND status='pending'",
                     (event.id,),

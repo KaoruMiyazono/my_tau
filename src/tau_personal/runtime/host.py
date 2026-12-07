@@ -84,6 +84,7 @@ class RunResult:
     ok: bool
     text: str
     diagnostic: Diagnostic | None = None
+    empty_reply: bool = False
 
 
 class CodingSessionHost:
@@ -101,10 +102,17 @@ class CodingSessionHost:
 
     @classmethod
     async def open(
-        cls, settings: HostSettings, provider: ModelProvider, *, session_id: str | None = None
+        cls,
+        settings: HostSettings,
+        provider: ModelProvider,
+        *,
+        session_id: str | None = None,
+        fresh: bool = False,
     ) -> CodingSessionHost:
+        if fresh and session_id is not None:
+            raise ValueError("Fresh session cannot select an existing identifier")
         host = cls(settings, provider)
-        host.session = await host._prepare(fresh=False, session_id=session_id)
+        host.session = await host._prepare(fresh=fresh, session_id=session_id)
         return host
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
@@ -302,11 +310,15 @@ class CodingSessionHost:
                         last = event.message
             await self._refresh_preview(self.session)
             if last is None:
-                return RunResult(True, "请求已由原生输入流程处理；无最终文本回复。")
+                return RunResult(
+                    True, "请求已由原生输入流程处理；无最终文本回复。", empty_reply=True
+                )
             if last.stop_reason != "stop":
                 diagnostic = model_diagnostic(last)
                 return RunResult(False, "模型未产生正常最终回答。", diagnostic)
-            return RunResult(True, last.text or "模型未返回可显示的文本。")
+            return RunResult(
+                True, last.text or "模型未返回可显示的文本。", empty_reply=not last.text
+            )
 
     def cancel(self) -> None:
         self.session.cancel()

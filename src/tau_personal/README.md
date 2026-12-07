@@ -45,7 +45,7 @@ src/tau_personal/
 
 ## Always-On V1 开发进度
 
-目前完成 **Step 1：状态层** 和 **Step 2：定时引擎/waiting 模块**，但尚未装配到运行中的应用。
+目前完成 **Step 1：状态层**、**Step 2：定时引擎/waiting 模块** 和 **Step 3：事件 Worker/动态提示词/双 Host**，但尚未装配到运行中的 Telegram 应用。
 
 `ChannelStore` 增加 `events` / `timers` / `runs` 表与事务接口，兼容旧库，仍由原来的单连接拥有数据库。事件正文只是待处理暂存，终态逻辑清空；这不是磁盘安全擦除或零留存承诺。已开始执行的事件重启不重跑；合批领取不跨命令。状态契约见 [028](dev-notes/028-alwayson-state-foundation.md)。
 
@@ -53,7 +53,11 @@ src/tau_personal/
 
 `runtime/waiting.py` 提供本地查询/取消：最多展示 100 项并提示截断；消息按整组分段处理，仅读取元数据，**不读取/展示 outbox 正文**；任务备注仅作脱敏本地预览（不是完整 DLP）。取消不代表停止已开始的执行，也不能撤回已发送/投递未知的消息。规则与验证见 [029](dev-notes/029-alwayson-timers-and-waiting.md)。
 
-**尚未接入应用生命周期、3 秒等待、SILENT 文本判定、隔离 Host、定时工具或 `/waiting` 命令。**现有 Worker 和服务生命周期保持原样，不会因本次代码更新自动建立任务或启动真实服务；后续按设计 Step 3–5 继续。
+`Worker` 新增显式 `event_factory(mode, native_id)` 模式，和旧 Agent FIFO、直查模式互斥；复用同一执行/超时/取消/清理路径。事件消费者启动时恢复并扫描 pending，默认 3 秒仅合批连续普通文本（最多首条 + 8 条、合计 16000 字符），不跨命令/Skill/timer；停机前未进入 run 的 claim 退回。timer 不发 ACK/progress，成功空回复或 SILENT 不写 outbox，失败不会被普通静默协议掩盖。主/巡检各自懒加载原生会话，巡检不改主指针。原生窗口估算达到 80% 时，在下一次巡检前以 public `new` 轮换，旧历史仍保留。
+
+事件工厂在没有显式会话编号时必须使用 `CodingSessionHost.open(..., fresh=True)`，不能沿用“选最近会话”的默认行为；这也是尚未改动当前 Application 装配的原因。动态 timer/日报/巡检指令只进入回合文本，不修改 System Prompt；只读指令是模型指导，不是权限沙箱。详见 [030](dev-notes/030-alwayson-event-worker.md)。
+
+**尚未接入应用生命周期、定时工具或 `/waiting` 命令。**当前 Telegram 仍使用旧 Agent FIFO，3 秒合批和 timer 静默只在显式事件 Worker 中生效；不会因本次代码更新自动建立任务、启动服务或启用主动推送。后续按设计 Step 4–5 继续。
 
 ## 开发命令
 
