@@ -7,11 +7,11 @@ import re
 import sqlite3
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from typing import Literal, cast
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tau_agent.types import JSONValue
+from tau_personal.runtime.timezones import parse_zone
 
 Source = Literal["telegram", "timer"]
 SessionMode = Literal["main", "isolated"]
@@ -84,19 +84,6 @@ def _ids(values: list[int]) -> None:
 def _text(value: str, maximum: int) -> None:
     if not isinstance(value, str) or not value.strip() or len(value) > maximum or "\x00" in value:
         raise ValueError("Invalid platform text")
-
-
-def _zone(value: str) -> None:
-    if re.fullmatch(r"[+-][0-9]{2}:[0-9]{2}", value):
-        hours, minutes = map(int, value[1:].split(":"))
-        if hours > 23 or minutes > 59:
-            raise ValueError("Invalid zone")
-        timezone(timedelta(hours=hours, minutes=minutes) * (1 if value[0] == "+" else -1))
-        return
-    try:
-        ZoneInfo(value)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError("Invalid zone") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,7 +459,7 @@ class AlwaysOnStore:
         ):
             raise ValueError("Invalid timer specification")
         if zone:
-            _zone(zone)
+            parse_zone(zone)
         if repeat in {"daily", "weekdays"}:
             if (
                 not zone
