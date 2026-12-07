@@ -438,6 +438,11 @@ class AlwaysOnStore:
         row = self.db.execute("SELECT * FROM timers WHERE id=?", (timer_id,)).fetchone()
         return _timer(row) if row else None
 
+    def timer_for_key(self, key: str) -> TimerRow | None:
+        _text(key, 200)
+        row = self.db.execute("SELECT * FROM timers WHERE idempotency_key=?", (key,)).fetchone()
+        return _timer(row) if row else None
+
     def insert_timer(
         self,
         *,

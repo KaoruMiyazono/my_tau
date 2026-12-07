@@ -93,6 +93,8 @@ CONFIG_FIELDS = frozenset(
         "runtime.data_dir",
         "runtime.watch_data_root",
         "runtime.system_prompt_file",
+        "runtime.alwayson_enabled",
+        "runtime.alwayson_timezone",
         "resources.extension_paths",
         "resources.trust_project",
         "resources.skills_enabled",

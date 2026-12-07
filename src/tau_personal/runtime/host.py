@@ -21,6 +21,7 @@ from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager, validate_session_id
 from tau_coding.session_preparation import PreparedCodingSession, prepare_coding_session
+from tau_personal.runtime.alwayson_environment import AlwaysOnBinding, binding_environment
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -31,6 +32,7 @@ from tau_personal.runtime.diagnostics import (
 from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
+from tau_personal.runtime.timezones import parse_zone
 from tau_personal.runtime.watch_environment import watch_environment
 
 Operation = Literal["prompt", "compact", "new", "resume"]
@@ -51,6 +53,8 @@ class HostSettings:
     auto_compact_enabled: bool = False
     watch_data_root: Path | None = None
     system_prompt_file: Path | None = None
+    alwayson_enabled: bool = False
+    alwayson_timezone: str | None = None
 
     @property
     def health_mode(self) -> bool:
@@ -61,6 +65,10 @@ class HostSettings:
         return TauPaths(home=self.data_dir / "tau", agents_home=self.data_dir / "agents")
 
     def __post_init__(self) -> None:
+        if type(self.alwayson_enabled) is not bool:
+            raise ValueError("Invalid always-on switch")
+        if self.alwayson_timezone is not None:
+            parse_zone(self.alwayson_timezone)
         if not self.cwd.is_dir() or not self.model.strip():
             raise ValueError("Invalid coding-session settings")
         if (
@@ -90,7 +98,16 @@ class RunResult:
 class CodingSessionHost:
     """Borrow a provider; native SessionManager/Storage remain history owners."""
 
-    def __init__(self, settings: HostSettings, provider: ModelProvider) -> None:
+    def __init__(
+        self,
+        settings: HostSettings,
+        provider: ModelProvider,
+        *,
+        alwayson: AlwaysOnBinding | None = None,
+    ) -> None:
+        if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
+            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
+        self.alwayson = alwayson if settings.alwayson_enabled else None
         self.settings = settings
         self.provider = provider
         self.paths = settings.tau_paths
@@ -108,10 +125,11 @@ class CodingSessionHost:
         *,
         session_id: str | None = None,
         fresh: bool = False,
+        alwayson: AlwaysOnBinding | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
-        host = cls(settings, provider)
+        host = cls(settings, provider, alwayson=alwayson)
         host.session = await host._prepare(fresh=fresh, session_id=session_id)
         return host
 
@@ -165,11 +183,13 @@ class CodingSessionHost:
             max_retries=0,
         )
         health_extension = Path(__file__).parents[1] / "extensions" / "watch_tools.py"
-        extra_paths = (
-            tuple(dict.fromkeys((health_extension, *settings.extension_paths)))
-            if settings.health_mode
-            else settings.extension_paths
-        )
+        managed = [health_extension] if settings.health_mode else []
+        if settings.alwayson_enabled:
+            managed.append(Path(__file__).parents[1] / "extensions" / "alwayson_tools.py")
+        extra_paths = tuple(dict.fromkeys((*managed, *settings.extension_paths)))
+        allowed = {"watch_status", "health_summary"}
+        if settings.alwayson_enabled:
+            allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
         prepared = await self._prepare_native(
             CodingSessionConfig(
                 provider=self.provider,
@@ -198,9 +218,7 @@ class CodingSessionHost:
                 skills_enabled=settings.skills_enabled,
                 extensions_enabled=settings.extensions_enabled,
                 extension_paths=extra_paths,
-                allowed_tool_names=frozenset({"watch_status", "health_summary"})
-                if settings.health_mode
-                else None,
+                allowed_tool_names=frozenset(allowed) if settings.health_mode else None,
                 project_extensions_enabled=settings.project_extensions_enabled,
                 auto_compact_enabled=settings.auto_compact_enabled,
             )
@@ -211,6 +229,12 @@ class CodingSessionHost:
             await prepared.abort()
             raise
         try:
+            if settings.alwayson_enabled and not {
+                "schedule_task",
+                "list_waiting",
+                "cancel_waiting",
+            } <= {tool.name for tool in session.tools}:
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
             if created:
                 self.manager.index_session(record)
             if archived and not self.manager.unarchive_session(record.id):
@@ -227,10 +251,11 @@ class CodingSessionHost:
         return session
 
     async def _prepare_native(self, config: CodingSessionConfig) -> PreparedCodingSession:
-        if self.settings.health_mode:
-            async with watch_environment(self.settings.watch_data_root):
-                return await prepare_coding_session(config)
-        return await prepare_coding_session(config)
+        with binding_environment(self.alwayson):
+            if self.settings.health_mode:
+                async with watch_environment(self.settings.watch_data_root):
+                    return await prepare_coding_session(config)
+            return await prepare_coding_session(config)
 
     async def _refresh_preview(self, session: CodingSession) -> None:
         try:

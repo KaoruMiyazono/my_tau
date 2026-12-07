@@ -11,6 +11,7 @@ from typing import cast
 
 from tau_personal.channels.telegram.alwayson_store import EventRow, SessionMode, Source
 from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.alwayson_environment import run_environment
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -203,6 +204,10 @@ class Worker:
         except Exception as error:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
 
+    async def _execute_scoped(self, job: Job) -> RunResult:
+        with run_environment(self.store, self._run_id):
+            return await self._execute(job)
+
     async def _execute(self, job: Job) -> RunResult:
         if self.query is not None:
             return await self.query(cast(QueryOperation, job.kind), job.text)
@@ -324,7 +329,9 @@ class Worker:
         self._progress_count = 0
         if self.event_factory is None:
             self.store.started(job.message_id)
-        self.active = asyncio.create_task(self._execute(job), name="personal-native-operation")
+        self.active = asyncio.create_task(
+            self._execute_scoped(job), name="personal-native-operation"
+        )
         finished = False
         try:
             completed, _ = await asyncio.wait({self.active}, timeout=self.timeout)

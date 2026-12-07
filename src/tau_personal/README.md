@@ -57,7 +57,9 @@ src/tau_personal/
 
 事件工厂在没有显式会话编号时必须使用 `CodingSessionHost.open(..., fresh=True)`，不能沿用“选最近会话”的默认行为；这也是尚未改动当前 Application 装配的原因。动态 timer/日报/巡检指令只进入回合文本，不修改 System Prompt；只读指令是模型指导，不是权限沙箱。详见 [030](dev-notes/030-alwayson-event-worker.md)。
 
-**尚未接入应用生命周期、定时工具或 `/waiting` 命令。**当前 Telegram 仍使用旧 Agent FIFO，3 秒合批和 timer 静默只在显式事件 Worker 中生效；不会因本次代码更新自动建立任务、启动服务或启用主动推送。后续按设计 Step 4–5 继续。
+**Step 4 原生工具已完成**：显式 `runtime.alwayson_enabled = true` 可加载 `schedule_task` / `list_waiting` / `cancel_waiting`。SDK Host 必须提供 `AlwaysOnBinding`，工具还必须处于事件 Worker 的有效当前 run；共享 SQLite 不进环境变量、不跨线程。可设 `runtime.alwayson_timezone = "Asia/Shanghai"`；创建校验未来一年、DST、工作日顺延、5–1440 分钟间隔及 run/工具调用编号幂等。默认关闭，不自动建立任务，详见 [031](dev-notes/031-alwayson-native-tools.md)。
+
+**尚未接入应用生命周期或 `/waiting` 命令。**当前 Telegram 仍使用旧 Agent FIFO，3 秒合批和 timer 静默只在显式事件 Worker 中生效；启用开关的完整应用装配在 Step 5 完成，本切片不要部署。不会自动启动服务或启用主动推送。
 
 ## 开发命令
 
@@ -106,7 +108,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 ## 可选腕表健康模式
 
-新私有配置的 `[runtime]` 可显式添加 `watch_data_root` 和 `system_prompt_file`（相对配置文件解析）。任一字段存在即启用健康模式，LLM 工具 allow-list 只允许 `watch_status` / `health_summary`，不再提供 read/write/edit/bash。未配置时原 coding 模式不变。**应用不再限于分析：还可显式启用后台实时采集服务**，由已有采集器持续接收/存储数据，不依赖 LLM 循环或当前是否有聊天请求。未启用采集服务时仍可只读查询已有外部数据。
+新私有配置的 `[runtime]` 可显式添加 `watch_data_root` 和 `system_prompt_file`（相对配置文件解析）。任一字段存在即启用健康模式，LLM 工具 allow-list 默认只允许 `watch_status` / `health_summary`；显式开启 always-on 后再增加三个平台定时/待办工具，仍不提供 read/write/edit/bash。未配置时原 coding 模式不变。**应用不再限于分析：还可显式启用后台实时采集服务**，由已有采集器持续接收/存储数据，不依赖 LLM 循环或当前是否有聊天请求。未启用采集服务时仍可只读查询已有外部数据。
 
 `watch_status` 经原生 ExtensionAPI 注册，以 `asyncio.to_thread` 只读查询状态 JSON，不读取采集器配置/数据库、不 import 采集器、不探测 PID、不启停进程。心跳可能过期、缺失或来自未来，状态记录不是存活证明。工具仅展示固定状态、消息数和更新时间，不回显原始错误正文。
 

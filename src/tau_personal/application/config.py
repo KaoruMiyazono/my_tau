@@ -12,6 +12,7 @@ from tau_personal.runtime.collector_settings import CollectorSettings
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.host import HostSettings
+from tau_personal.runtime.timezones import parse_zone
 
 
 class ConfigError(ValueError):
@@ -45,7 +46,14 @@ def load_config(path: Path) -> Config:
     expected = {
         "telegram": {"token", "user_id", "chat_id"},
         "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
-        "runtime": {"cwd", "data_dir", "watch_data_root", "system_prompt_file"},
+        "runtime": {
+            "cwd",
+            "data_dir",
+            "watch_data_root",
+            "system_prompt_file",
+            "alwayson_enabled",
+            "alwayson_timezone",
+        },
         "collector": {"enabled", "entrypoint", "config_file"},
         "resources": {
             "trust_project",
@@ -137,6 +145,15 @@ def load_config(path: Path) -> Config:
         load_health_prompt(prompt, watch_root=watch)
     except SafeFailure as error:
         raise ConfigError("runtime.system_prompt_file", error.diagnostic.reason) from None
+    alwayson = runtime.get("alwayson_enabled", False)
+    if type(alwayson) is not bool:
+        raise ConfigError("runtime.alwayson_enabled", Reason.INVALID)
+    timezone = text("runtime", "alwayson_timezone") if "alwayson_timezone" in runtime else None
+    if timezone is not None:
+        try:
+            parse_zone(timezone)
+        except ValueError:
+            raise ConfigError("runtime.alwayson_timezone", Reason.INVALID) from None
     resources = data.get("resources", {})
     extension_paths = resources.get("extension_paths", [])
     if not isinstance(extension_paths, list) or any(
@@ -171,6 +188,8 @@ def load_config(path: Path) -> Config:
         auto_compact_enabled=auto,
         watch_data_root=watch,
         system_prompt_file=prompt,
+        alwayson_enabled=alwayson,
+        alwayson_timezone=timezone,
     )
     collection = data.get("collector", {})
     enabled = collection.get("enabled", False)
