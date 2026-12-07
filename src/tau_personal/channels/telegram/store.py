@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from tau_personal.channels.telegram.alwayson_store import AlwaysOnStore
 from tau_personal.channels.telegram.client import chunks
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 
@@ -21,7 +24,7 @@ class Delivery:
     attempts: int
 
 
-class ChannelStore:
+class ChannelStore(AlwaysOnStore):
     """One process/connection owner; SQLite transactions precede external effects."""
 
     def __init__(self, path: Path, *, binding: tuple[int, int, int, str]) -> None:
@@ -49,20 +52,28 @@ class ChannelStore:
                 raise SafeFailure(Diagnostic(Stage.STATE, Reason.BINDING))
             if row is None:
                 self.db.execute("INSERT INTO meta VALUES('binding',?)", (encoded,))
+            self._initialize_alwayson()
         except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
             self.db.close()
             raise
 
-    def _transaction(self, statements: list[tuple[str, tuple[object, ...]]]) -> None:
+    @contextmanager
+    def _atomic(self) -> Iterator[None]:
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            for sql, values in statements:
-                self.db.execute(sql, values)
+            yield
             self.db.execute("COMMIT")
         except BaseException:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             raise
+
+    def _transaction(self, statements: list[tuple[str, tuple[object, ...]]]) -> None:
+        with self._atomic():
+            for sql, values in statements:
+                self.db.execute(sql, values)
 
     @property
     def offset(self) -> int:
