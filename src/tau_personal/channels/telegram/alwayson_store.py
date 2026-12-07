@@ -169,6 +169,11 @@ class AlwaysOnStore:
     def _initialize_alwayson(self) -> None:
         self.db.executescript(_SCHEMA)
 
+    def event_backlog(self) -> int:
+        return int(
+            self.db.execute("SELECT COUNT(*) FROM events WHERE status='pending'").fetchone()[0]
+        )
+
     def get_event(self, event_id: int) -> EventRow | None:
         _positive(event_id)
         row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()

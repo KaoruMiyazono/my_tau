@@ -23,7 +23,8 @@ data_dir = "~/.tau-personal-coding"
 alwayson_enabled = false
 # 建议显式指定 IANA 时区；省略依次使用 TZ、本地时区软链、固定 +08:00。
 # alwayson_timezone = "Asia/Shanghai"
-# 可选健康模式：任一字段启用后仅开放 watch_status / health_summary，不再提供编码工具。
+# 可选健康模式：健康工具仅 watch_status / health_summary，不再提供编码工具。
+# always-on 开启时另加三个平台任务工具，但仍不能写采集数据或控制进程。
 # watch_data_root = "/path/to/watch-output"
 # system_prompt_file = "src/tau_personal/prompts/health_agent.md"
 # 查询工具只读；启用下方采集服务后，由采集子进程写根目录。与 data_dir 必须互不包含。

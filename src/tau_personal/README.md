@@ -6,11 +6,12 @@
 
 ```text
 Telegram HTTP / authorization / durable requests + delivery
-  ├─ Agent queue (1 active + 8 pending)
-  │   → prepare_coding_session → CodingSession
-  │     → native tools / sessions / context / compaction / extensions
-  └─ read-only query queue (1 active + 8 pending)
-      → shared local watch_status / health_summary functions (no LLM)
+  ├─ Agent owner: default FIFO / opt-in durable events (1 active + bounded pending)
+  │   → native main / isolated patrol CodingSession
+  │     → tools / sessions / context / compaction / extensions
+  ├─ opt-in TimerLoop → same durable events (never another Agent)
+  └─ local query queue (1 active + 8 pending)
+      → watch_status / health_summary / waiting (no LLM; waiting cancel changes platform state)
 ```
 
 所有新增实现、测试、示例和逐步 devnote 都在 `src/tau_personal/`。不改 `tau_ai`、`tau_agent`、`tau_coding`、根 tests、pyproject 或上游文档。用户目录、真实配置/凭证、旧 session 不属于代码迁移。
@@ -45,7 +46,7 @@ src/tau_personal/
 
 ## Always-On V1 开发进度
 
-目前完成 **Step 1：状态层**、**Step 2：定时引擎/waiting 模块** 和 **Step 3：事件 Worker/动态提示词/双 Host**，但尚未装配到运行中的 Telegram 应用。
+**Step 1–5 已完成离线实现与验收**：状态层、定时计算/waiting、事件 Worker/双 Host、原生定时工具和 Telegram 应用装配。默认关闭主动模式，没有默认巡检或简报任务；本轮未修改真实配置或启动服务。
 
 `ChannelStore` 增加 `events` / `timers` / `runs` 表与事务接口，兼容旧库，仍由原来的单连接拥有数据库。事件正文只是待处理暂存，终态逻辑清空；这不是磁盘安全擦除或零留存承诺。已开始执行的事件重启不重跑；合批领取不跨命令。状态契约见 [028](dev-notes/028-alwayson-state-foundation.md)。
 
@@ -59,7 +60,20 @@ src/tau_personal/
 
 **Step 4 原生工具已完成**：显式 `runtime.alwayson_enabled = true` 可加载 `schedule_task` / `list_waiting` / `cancel_waiting`。SDK Host 必须提供 `AlwaysOnBinding`，工具还必须处于事件 Worker 的有效当前 run；共享 SQLite 不进环境变量、不跨线程。可设 `runtime.alwayson_timezone = "Asia/Shanghai"`；创建校验未来一年、DST、工作日顺延、5–1440 分钟间隔及 run/工具调用编号幂等。默认关闭，不自动建立任务，详见 [031](dev-notes/031-alwayson-native-tools.md)。
 
-**尚未接入应用生命周期或 `/waiting` 命令。**当前 Telegram 仍使用旧 Agent FIFO，3 秒合批和 timer 静默只在显式事件 Worker 中生效；启用开关的完整应用装配在 Step 5 完成，本切片不要部署。不会自动启动服务或启用主动推送。
+**Step 5 已装配**：开启后由应用创建一个事件 Worker 和 TimerLoop，主/巡检共用串行 owner；关闭时仍走旧 Agent FIFO，`/waiting` 仍可检查/取消保留任务。启动恢复、跨入口消息去重、容量/投递积压、生产者先停/消费者清理/数据库最后关闭均已接入，见 [032](dev-notes/032-alwayson-telegram-integration.md)。
+
+由操作者确认费用与隐私后，在私有配置的已有 `[runtime]` 下设置：
+
+```toml
+alwayson_enabled = true
+alwayson_timezone = "Asia/Shanghai"
+```
+
+按原有源码 CLI、宿主工具/采集许可和进程锁启动；不要重复开启相同 Bot。可明确要求 Agent 建立提醒、每日简报或每 15 分钟的腕表巡检，以工具返回的 `t<id>`、下次时刻和规则时区为准；不因开启开关自动生成任务。工具的逐任务授权/首次健康外发提示是模型指导，不是硬确认门控。
+
+`/waiting`、`/waiting cancel t3`、`/waiting cancel m12`（支持自己的 Bot suffix）均不调用模型、不进入原生对话，仍经 Telegram/本地投递记录；取消在独立本地队列处理，不保证抢在已经开始的发送前完成。timer 成功 SILENT 仍可能有模型费用和原生历史，不是零留存。关闭主动模式只停止新的定时消费，不删除任务或原生历史；已有 outbox 仍按原规则投递，可取消整组尚未尝试的消息。重新开启会恢复已知未执行的 pending 事件，并按迟到规则处理任务，不重跑运行未知的事件。
+
+事件入口 pending 上限 8，投递待处理达到 32 时暂缓新 Agent 请求/定时入队；TimerLoop 受限时等待最多 30 秒或显式 wake，不忙循环。阈值不是整个库、已准入结果或长期存储的绝对上限，也不保证准点/长期生产可靠性。
 
 ## 开发命令
 
@@ -87,12 +101,13 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills；若显式配置健康 prompt，会只读校验该 Markdown，不读取采集数据。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
 
-`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/watch`、`/health` 使用独立本地只读队列，也不调用模型；`/cancel` 绕过 FIFO 只取消当前 Agent 操作，不取消直查/不停采集；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。队列只在内存，重启不重跑 accepted/started 请求。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/watch`、`/health`、`/waiting` 使用独立本地队列，也不调用模型（waiting cancel 会修改平台状态）；`/cancel` 绕过 FIFO 只取消当前 Agent 操作，不取消直查/不停采集；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 ## 无模型直接查询
 
 | 指令 | 功能 |
 | --- | --- |
+| `/waiting` / `/waiting cancel t3`（或 m12） | 本地列出/取消平台待办，不读待发消息正文、不调用模型 |
 | `/watch` | 直接读取采集进程心跳/设备状态，区别于 Agent 自身的 `/status` |
 | `/health YYYY-MM-DD [用户编号]` | 直接读取指定用户/本地日期的健康摘要；单用户可省编号，多用户返回编号供继续选择 |
 

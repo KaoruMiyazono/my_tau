@@ -91,8 +91,56 @@ class ChannelStore(AlwaysOnStore):
         row = self.db.execute("SELECT digest FROM requests WHERE id=?", (message_id,)).fetchone()
         if row:
             return "duplicate" if row[0] == digest else "conflict"
+        if self.db.execute(
+            "SELECT 1 FROM events WHERE source='telegram' AND external_id=?",
+            (f"telegram:{message_id}",),
+        ).fetchone():
+            return "duplicate"
         self.db.execute("INSERT INTO requests VALUES(?,?,?,'accepted')", (message_id, digest, kind))
         return "new"
+
+    def admit_event(
+        self, message_id: int, kind: str, text: str, received_at: str, *, capacity: int = 8
+    ) -> bool:
+        """One transaction reserves global message dedup and either an event or rejection."""
+        if (
+            kind not in {"prompt", "new", "compact", "resume"}
+            or type(capacity) is not int
+            or capacity < 1
+        ):
+            raise ValueError("Invalid event admission")
+        with self._atomic():
+            if self.claim(message_id, kind, text) != "new":
+                return False
+            rejection = None
+            if (
+                (kind == "prompt" and (not text.strip() or len(text) > 16000))
+                or (
+                    kind == "resume"
+                    and not (
+                        text.isascii() and text.isdecimal() and len(text) <= 9 and int(text) > 0
+                    )
+                )
+                or (kind in {"new", "compact"} and bool(text))
+            ):
+                rejection = "参数无效或输入超过 16000 字符；本次未执行。"
+            elif self.event_backlog() >= capacity:
+                rejection = "等待队列已满；本次未执行。"
+            elif self.counts()[0] >= 32:
+                rejection = "发送积压；本次未执行，请稍后使用新的消息重试。"
+            if rejection:
+                self.db.execute("UPDATE requests SET status='rejected' WHERE id=?", (message_id,))
+                for sql, values in self._delivery_statements(f"{message_id}:final", rejection):
+                    self.db.execute(sql, values)
+                return False
+            # This row is a digest-only ledger, NOT a second execution owner.
+            self.db.execute("UPDATE requests SET status='event' WHERE id=?", (message_id,))
+            ident = self.insert_event(
+                "telegram", f"telegram:{message_id}", "main", kind, {"text": text}, received_at
+            )
+            if ident is None:
+                raise SafeFailure(Diagnostic(Stage.STATE, Reason.STORAGE))
+            return True
 
     def session_numbers(self, native_ids: list[str]) -> dict[str, int]:
         self._transaction(
@@ -189,8 +237,8 @@ class ChannelStore(AlwaysOnStore):
                 self._delivery_statements(
                     f"{mid}:final",
                     (
-                        "重启恢复：本地查询未运行或结果未确认；未自动重新读取，未调用模型。"
-                        if kind in {"watch", "health"}
+                        "重启恢复：本地查询/待办操作未运行或结果未确认；未自动重新读取或取消，未调用模型。"
+                        if kind in {"watch", "health", "waiting"}
                         else "重启恢复：请求未运行或执行结果未确认；未自动重新运行模型/工具。"
                     ),
                 )

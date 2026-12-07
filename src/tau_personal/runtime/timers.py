@@ -188,6 +188,7 @@ class TimerLoop:
         now_fn: Callable[[], datetime] = utc_now,
         wait_fn: WaitFn = wait_any,
         check_seconds: float = CHECK_SECONDS,
+        can_queue: Callable[[], bool] | None = None,
     ) -> None:
         if (
             isinstance(check_seconds, bool)
@@ -203,6 +204,8 @@ class TimerLoop:
         self.wake_event = asyncio.Event()
         self.stop_event = asyncio.Event()
         self._running = False
+        self._can_queue = can_queue
+        self.blocked = False
 
     def wake(self) -> None:
         self.wake_event.set()
@@ -214,15 +217,21 @@ class TimerLoop:
     def step(self) -> int:
         try:
             now = as_utc(self._now())
-            return sum(
-                fire_timer(self._store, timer, now)
-                for timer in self._store.due_timers(iso_utc(now))
-            )
+            queued = 0
+            self.blocked = False
+            for timer in self._store.due_timers(iso_utc(now)):
+                if self._can_queue is not None and not self._can_queue():
+                    self.blocked = True
+                    break
+                queued += fire_timer(self._store, timer, now)
+            return queued
         except Exception as error:
             self._fail(error)
 
     def sleep_seconds(self) -> float:
         try:
+            if self.blocked:
+                return self._check_seconds
             due = self._store.next_timer_due()
             if due is None:
                 return self._check_seconds

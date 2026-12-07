@@ -7,11 +7,13 @@ import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from tau_agent.provider import ModelProvider
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
 from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.runtime.alwayson_environment import AlwaysOnBinding
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -21,6 +23,7 @@ from tau_personal.runtime.diagnostics import (
 )
 from tau_personal.runtime.direct_queries import (
     HEALTH_USAGE,
+    WAITING_USAGE,
     WATCH_USAGE,
     QueryOperation,
     execute_query,
@@ -28,17 +31,21 @@ from tau_personal.runtime.direct_queries import (
 )
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
 from tau_personal.runtime.session_listing import list_sessions_text
-from tau_personal.runtime.worker import Worker
+from tau_personal.runtime.timers import TimerLoop, WaitFn, iso_utc, wait_any
+from tau_personal.runtime.waiting import cancel_waiting, format_waiting_text, list_waiting
+from tau_personal.runtime.worker import EventFactory, Worker
 
 HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
+    "/waiting [cancel t3|m12]：本地查询/取消待办，不调用模型。\n"
     "/watch：本地直查采集状态，不调用模型。\n"
     "/health YYYY-MM-DD [用户编号]：本地直查健康摘要，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
     "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列/不停采集。\n"
     "watch/health 使用独立只读队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
+    "定时模式须显式开启 runtime.alwayson_enabled；到期模型调用可能计费，必要时推送 Telegram。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
 
@@ -54,9 +61,16 @@ class Application:
         chat_id: int,
         clock: Callable[[], float] = time.time,
         factory: Callable[[], Awaitable[CodingSessionHost]] | None = None,
+        event_factory: EventFactory | None = None,
+        wait_fn: WaitFn = wait_any,
+        batch_wait: float = 3.0,
     ) -> None:
         if any(type(v) is not int or v <= 0 for v in (user_id, chat_id)):
             raise ValueError("Explicit owner/private chat required")
+        if (settings.alwayson_enabled and factory is not None) or (
+            not settings.alwayson_enabled and event_factory is not None
+        ):
+            raise ValueError("Use a mode-aware factory only with always-on enabled")
         self.settings, self.provider, self.peer = settings, provider, peer
         self.user_id, self.chat_id = user_id, chat_id
         self.clock = clock
@@ -67,6 +81,11 @@ class Application:
         self.query_worker: Worker | None = None
         self.sender: asyncio.Task[None] | None = None
         self.poller: asyncio.Task[None] | None = None
+        self.timer_loop: TimerLoop | None = None
+        self.timer_runner: asyncio.Task[None] | None = None
+        self.alwayson: AlwaysOnBinding | None = None
+        self.event_factory = event_factory or self._open_event_host
+        self.wait_fn, self.batch_wait = wait_fn, batch_wait
         self._close_task: asyncio.Task[None] | None = None
         self.factory = factory or self._open_host
         self.resume_factory = self._resume_host if factory is None else None
@@ -75,11 +94,31 @@ class Application:
     async def _open_host(self) -> CodingSessionHost:
         assert self.store is not None
         return await CodingSessionHost.open(
-            self.settings, self.provider, session_id=self.store.current_session
+            self.settings,
+            self.provider,
+            session_id=self.store.current_session,
+            fresh=self.store.current_session is None and self.store.patrol_session is not None,
         )
 
     async def _resume_host(self, native_id: str) -> CodingSessionHost:
         return await CodingSessionHost.open(self.settings, self.provider, session_id=native_id)
+
+    def _now(self) -> datetime:
+        return datetime.fromtimestamp(self.clock(), UTC)
+
+    async def _open_event_host(self, mode: str, native_id: str | None) -> CodingSessionHost:
+        del mode
+        return await CodingSessionHost.open(
+            self.settings,
+            self.provider,
+            session_id=native_id,
+            fresh=native_id is None,
+            alwayson=self.alwayson,
+        )
+
+    def _timer_capacity(self) -> bool:
+        assert self.store is not None
+        return self.store.event_backlog() < 8 and self.store.counts()[0] < 32
 
     # Open a new coding session host.
     async def start(self) -> None:
@@ -102,11 +141,35 @@ class Application:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         try:
             self.store.recover()
-            self.worker = Worker(self.store, self.factory, resume_factory=self.resume_factory)
+            if self.settings.alwayson_enabled:
+                self.worker = Worker(
+                    self.store,
+                    None,
+                    event_factory=self.event_factory,
+                    now_fn=self._now,
+                    wait_fn=self.wait_fn,
+                    batch_wait=self.batch_wait,
+                )
+                self.timer_loop = TimerLoop(
+                    self.store,
+                    on_event_queued=self.worker.wake,
+                    now_fn=self._now,
+                    wait_fn=self.wait_fn,
+                    can_queue=self._timer_capacity,
+                )
+                self.alwayson = AlwaysOnBinding(
+                    self.store, self.timer_loop.wake, self._now, self.settings.alwayson_timezone
+                )
+            else:
+                self.worker = Worker(self.store, self.factory, resume_factory=self.resume_factory)
             self.worker.start()
             self.query_worker = Worker(self.store, None, query=self._query)
             self.query_worker.start()
             self.sender = asyncio.create_task(self._send_loop(), name="personal-telegram-sender")
+            if self.timer_loop is not None:
+                self.timer_runner = asyncio.create_task(
+                    self.timer_loop.run_forever(), name="personal-timer-loop"
+                )
         except BaseException as error:
             try:
                 await self.aclose()
@@ -117,6 +180,30 @@ class Application:
             raise
 
     async def _query(self, kind: QueryOperation, text: str) -> RunResult:
+        if kind == "waiting":
+            assert self.store is not None
+            notice = (
+                "本地待办操作（未调用模型、不进入原生对话；经 Telegram 发送并保留渠道记录）。\n"
+            )
+            if not text:
+                return RunResult(
+                    True,
+                    notice
+                    + format_waiting_text(
+                        list_waiting(self.store), self.settings.alwayson_timezone
+                    ),
+                )
+            if re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", text):
+                return RunResult(
+                    True,
+                    notice
+                    + cancel_waiting(
+                        self.store,
+                        text.split()[1],
+                        wake=self.timer_loop.wake if self.timer_loop else None,
+                    ),
+                )
+            return RunResult(False, WAITING_USAGE, Diagnostic(Stage.REQUEST, Reason.INVALID))
         return await execute_query(self.settings.watch_data_root, kind, text)
 
     def _authorized(self, message: dict[str, Any]) -> bool:
@@ -158,7 +245,11 @@ class Application:
                 self.store.advance(uid)
                 return
             kind = base[1:].casefold()
-            if kind == "watch" and not args:
+            if kind == "waiting" and (
+                not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
+            ):
+                text = args[0].strip() if args else ""
+            elif kind == "watch" and not args:
                 text = ""
             elif kind == "health" and args and health_arguments(args[0]) is not None:
                 text = " ".join(args[0].split())
@@ -178,6 +269,8 @@ class Application:
                         if kind == "session"
                         else "用法：/resume 正整数编号；先用 /session 查看。"
                         if kind == "resume"
+                        else WAITING_USAGE
+                        if kind == "waiting"
                         else WATCH_USAGE
                         if kind == "watch"
                         else HEALTH_USAGE
@@ -188,10 +281,12 @@ class Application:
                 self.store.advance(uid)
                 return
         pending, _ = self.store.counts()
-        if kind in {"prompt", "watch", "health"} and pending >= 32:
+        if (
+            kind in {"watch", "health"} or kind == "prompt" and not self.settings.alwayson_enabled
+        ) and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
-        elif kind in {"watch", "health"}:
+        elif kind in {"watch", "health", "waiting"}:
             self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":
@@ -221,9 +316,12 @@ class Application:
         elif kind == "cancel":
             self.worker.cancel(mid)
         elif kind in {"prompt", "compact", "new", "resume"}:
-            self.worker.submit(
-                mid, cast(Operation, kind), text if kind in {"prompt", "resume"} else ""
-            )
+            normalized = text if kind in {"prompt", "resume"} else ""
+            if self.settings.alwayson_enabled:
+                if self.store.admit_event(mid, kind, normalized, iso_utc(self._now())):
+                    self.worker.wake()
+            else:
+                self.worker.submit(mid, cast(Operation, kind), normalized)
         self.store.advance(uid)
 
     def status_text(self) -> str:
@@ -237,6 +335,13 @@ class Application:
                 f"\n配置窗口 {self.settings.context_window_tokens} tokens；"
                 f"输出设置 {self.settings.max_output_tokens}；尚未加载原生用量。"
             )
+        text += "\n主动定时模式：" + (
+            "已开启（可能有模型用量/Telegram 通知）。"
+            if self.settings.alwayson_enabled
+            else "关闭；已有任务未删除。"
+        )
+        if self.timer_loop is not None and self.timer_loop.blocked:
+            text += "\n定时入队因队列/投递积压暂缓；不会忙循环或补发历史风暴。"
         if self.last_delivery is not None:
             text += (
                 "\n最近发送诊断（本进程）："
@@ -298,8 +403,11 @@ class Application:
                 and self.query_worker.runner is not None
             )
             self.poller = asyncio.create_task(self._poll_loop(), name="personal-telegram-poller")
+            supervised = {self.poller, self.sender, self.worker.runner, self.query_worker.runner}
+            if self.timer_runner is not None:
+                supervised.add(self.timer_runner)
             done, _ = await asyncio.wait(
-                {self.poller, self.sender, self.worker.runner, self.query_worker.runner},
+                supervised,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
@@ -321,10 +429,15 @@ class Application:
             await self.aclose()
 
     async def _close(self) -> None:
-        tasks = [t for t in (self.poller, self.sender) if t is not None]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Revoke tools and stop producers before draining consumers; DB closes last.
+        if self.alwayson is not None:
+            self.alwayson.active = False
+        if self.timer_loop is not None:
+            self.timer_loop.stop()
+        if self.poller is not None:
+            self.poller.cancel()
+        producers = [task for task in (self.poller, self.timer_runner) if task is not None]
+        await asyncio.gather(*producers, return_exceptions=True)
         try:
             workers = [worker for worker in (self.worker, self.query_worker) if worker is not None]
             results = await asyncio.gather(
@@ -336,6 +449,9 @@ class Application:
         except Exception as error:
             raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
         finally:
+            if self.sender is not None:
+                self.sender.cancel()
+                await asyncio.gather(self.sender, return_exceptions=True)
             if self.store is not None:
                 try:
                     self.store.aclose()

@@ -28,7 +28,7 @@ from tau_personal.runtime.turn_prompts import MAX_TURN_CHARS, is_silent, render_
 JobOperation = Operation | QueryOperation
 EventFactory = Callable[[SessionMode, str | None], Awaitable[CodingSessionHost]]
 _AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
-_QUERY_OPERATIONS = frozenset({"watch", "health"})
+_QUERY_OPERATIONS = frozenset({"watch", "health", "waiting"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +131,11 @@ class Worker:
         self.store.queue(
             f"{mid}:ack",
             (
-                "已接收，等待本地只读查询；本条请求不调用模型。"
+                (
+                    "已接收，等待本地待办操作；本条不调用模型。"
+                    if kind == "waiting"
+                    else "已接收，等待本地只读查询；本条请求不调用模型。"
+                )
                 if self.query is not None
                 else "已接收，等待执行。"
             )

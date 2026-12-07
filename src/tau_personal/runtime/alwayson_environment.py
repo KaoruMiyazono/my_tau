@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
@@ -28,6 +30,7 @@ class AlwaysOnBinding:
 class RunLease:
     store: ChannelStore = field(repr=False)
     run_id: int
+    task: asyncio.Task[Any] | None = field(default_factory=asyncio.current_task, repr=False)
     active: bool = True
 
 
@@ -68,6 +71,8 @@ def require_run(binding: AlwaysOnBinding | None) -> RunLease:
         or binding.thread != threading.get_ident()
         or lease is None
         or not lease.active
+        or lease.task is None
+        or lease.task.cancelling() > 0
         or lease.store is not binding.store
     ):
         raise SafeFailure(Diagnostic(Stage.REQUEST, Reason.CONDITION))
