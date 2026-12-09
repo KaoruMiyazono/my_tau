@@ -19,7 +19,13 @@ def rules_text(conn: sqlite3.Connection) -> str:
 def normalize(request: Mutation) -> Mutation:
     if not isinstance(request, Mutation) or not all(
         isinstance(value, str)
-        for value in (request.action, request.kind, request.subject, request.content)
+        for value in (
+            request.action,
+            request.kind,
+            request.subject,
+            request.content,
+            request.category,
+        )
     ):
         raise MemoryFailure(MemoryCode.INVALID)
     if request.action not in {
@@ -29,12 +35,33 @@ def normalize(request: Mutation) -> Mutation:
         "propose_rule",
         "confirm_rule",
         "cancel_rule",
+        "set_recall",
     }:
+        raise MemoryFailure(MemoryCode.INVALID)
+    if request.action != "set_recall" and (request.category or request.recall_allowed):
         raise MemoryFailure(MemoryCode.INVALID)
     if request.kind not in {"fact", "episode", "rule"}:
         raise MemoryFailure(MemoryCode.INVALID)
     if request.version is not None:
         positive(request.version)
+    if request.action == "set_recall":
+        if (
+            request.kind == "rule"
+            or type(request.recall_allowed) is not bool
+            or request.category not in {"preference", "project", "background", "unreviewed"}
+            or request.recall_allowed
+            and request.category == "unreviewed"
+            or request.version is None
+        ):
+            raise MemoryFailure(MemoryCode.INVALID)
+        return Mutation(
+            "set_recall",
+            kind=request.kind,
+            id=positive(request.id),
+            version=request.version,
+            category=request.category,
+            recall_allowed=request.recall_allowed,
+        )
     if request.action == "save":
         if request.kind != "fact":
             raise MemoryFailure(MemoryCode.INVALID)
@@ -72,6 +99,25 @@ def apply(conn: sqlite3.Connection, request: Mutation) -> MutationResult:
     from .service import _hash, _insert_fact
 
     action, kind, id = request.action, request.kind, request.id
+    if action == "set_recall":
+        from .privacy import sensitive
+
+        table = "facts" if kind == "fact" else "episodes"
+        row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (id,)).fetchone()
+        version = row["version"] if row and kind == "fact" else 1
+        if row is None or version != request.version:
+            raise MemoryFailure(MemoryCode.CONFLICT)
+        body = (row["subject"] + " " + row["content"]) if kind == "fact" else row["summary"]
+        if request.recall_allowed and sensitive(body):
+            raise MemoryFailure(MemoryCode.INVALID)
+        content_key = row["content_key"] if kind == "fact" else row["summary_key"]
+        conn.execute(
+            "INSERT INTO auto_policy VALUES(?,?,?,?,?,?) ON CONFLICT(kind,item_id) "
+            "DO UPDATE SET version=excluded.version,content_key=excluded.content_key,"
+            "category=excluded.category,allowed=excluded.allowed",
+            (kind, id, version, content_key, request.category, int(request.recall_allowed)),
+        )
+        return MutationResult(action, kind, id, version, True)
     if action == "save":
         id, changed = _insert_fact(conn, request.subject, request.content, "user")
         version = conn.execute("SELECT version FROM facts WHERE id=?", (id,)).fetchone()[0]

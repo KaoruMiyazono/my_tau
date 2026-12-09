@@ -43,10 +43,17 @@ enabled = false
 # 不自动从 Telegram/Bot ID 推导 owner；不要把 root 放进工作区/腕表数据根。
 [memory]
 enabled = false
+# 另行启用自动召回；默认关闭，不影响显式 memory 工具。
+auto_recall = false
+# auto_recall 开启后默认门控与主模型同服务/模型，每次独立请求可能收费。
+# gate_enabled=false 表示不用模型门控、仅本地已授权范围检索。
+gate_enabled = true
 # root = "~/.tau-personal-shared-memory"
 # owner = "my-logical-owner"
 # 规则工具只提候选；owner 用 /memory confirm p编号 后生效。
-# 不配置小模型，不做门控/自动巩固；本地保存不等于模型/Telegram 不接收内容。
+# 旧/新记忆均需 owner 本地按 ID/版本授权召回；敏感内容不自动放行。
+# 门控只发送当前用户消息（另有固定门控提示），不发送历史、记忆、工具/思考。
+# 尚无自动巩固；本地保存不等于模型/Telegram 不接收内容。
 
 [resources]
 # CodingSession 的资源/扩展机制，不是沙箱。受信扩展可以执行宿主代码。

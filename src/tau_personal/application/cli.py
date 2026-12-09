@@ -26,6 +26,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
+from tau_personal.runtime.memory_gate import GATE_TOKENS, GateClient
 
 
 @contextmanager
@@ -67,6 +68,25 @@ def _collection_permission(config: Config, allowed: bool) -> None:
         raise SafeFailure(Diagnostic(Stage.COLLECTION, Reason.PLATFORM))
 
 
+def create_gate_provider(config: Config) -> OpenAICompatibleProvider | None:
+    memory = config.host.memory
+    if memory is None or not memory.auto_recall or not memory.gate_enabled:
+        return None
+    # Explicitly reuse main endpoint/credential, never ambient config. A separate
+    # transport budget avoids mutating or racing the main provider's token cap.
+    return OpenAICompatibleProvider(
+        OpenAICompatibleConfig(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            max_retries=0,
+            max_tokens=GATE_TOKENS,
+            timeout_seconds=8.0,
+            provider_name="personal-memory-gate",
+            supports_images=False,
+        )
+    )
+
+
 async def serve(config: Config, *, allow_collection: bool = False) -> None:
     _collection_permission(config, allow_collection)
     try:
@@ -84,8 +104,18 @@ async def serve(config: Config, *, allow_collection: bool = False) -> None:
                 )
             )
             resources.push_async_callback(_close_resource, provider.aclose)
+            gate_provider = create_gate_provider(config)
+            gate = None
+            if gate_provider is not None:
+                resources.push_async_callback(_close_resource, gate_provider.aclose)
+                gate = GateClient(gate_provider, config.host.model)
             app = Application(
-                config.host, provider, peer, user_id=config.user_id, chat_id=config.chat_id
+                config.host,
+                provider,
+                peer,
+                user_id=config.user_id,
+                chat_id=config.chat_id,
+                gate=gate,
             )
             if config.collector is None:
                 await app.run()

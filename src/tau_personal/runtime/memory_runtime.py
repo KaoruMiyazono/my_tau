@@ -7,6 +7,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tau_personal.runtime.memory_gate import GateClient
 
 from tau_personal.memory import MemoryConfig, MemoryService
 from tau_personal.memory.models import MemoryCode, MemoryFailure
@@ -88,6 +92,7 @@ class MemoryRuntime:
 class MemoryBinding:
     runtime: MemoryRuntime
     rules: str = field(repr=False)
+    gate: GateClient | None = field(default=None, repr=False)
 
 
 _BINDING: ContextVar[MemoryBinding | None] = ContextVar("personal_memory", default=None)

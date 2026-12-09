@@ -45,11 +45,11 @@ src/tau_personal/
 
 每步执行前说明目标，每步写 `dev-notes/NNN-*.md`，验证后独立本地提交。新分支不自动推送；用户明确要求的旧成果同步已经完成。
 
-## 本地记忆：M1/M2 已实现，仅显式操作
+## 本地记忆：M1/M2/M3 已实现，自动召回默认关闭
 
 批准方案见 [033](dev-notes/033-memory-proposal-pending-review.md)，M1 记录见 [034](dev-notes/034-memory-storage-and-retrieval.md)。核心位于 `memory/`，不依赖 Telegram/TUI 业务、Provider 或模型调用，返回 `Fact` / `Episode` / `Checkpoint` / `BatchResult` / `MemoryStats` 等结构化数据，供原生 Extension、Telegram 和未来 Web 薄适配复用。
 
-M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。**默认关闭，不读旧历史，不自动召回/蒸馏**；小模型仍未选定，不继承主 Key。记忆开关独立于 Always-On。真实配置本轮未修改。
+M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。M3 门控/召回见 [036](dev-notes/036-memory-gate-and-authorized-recall.md)。**记忆与自动召回分别默认关闭，不回扫旧历史，不自动蒸馏**。按用户确认，门控暂用主模型同服务/同模型，额外独立请求可能收费。真实配置本轮未修改。
 
 在私有配置中可由操作者显式设置（不是运行授权）：
 
@@ -82,7 +82,7 @@ Telegram 和原生 /memory 支持：
 /memory consolidate
 ```
 
-consolidate 本阶段明确返回未配置，不调用模型/回扫历史；Telegram 不提供绝对路径命令，也不透传任意扩展 slash。Telegram 在已有独立本地队列授权/去重/投递，不打开 Host、不入原生对话，但结果仍留在 Telegram/outbox。Native 同步命令只返回“已排入本进程临时队列”，实际结果异步通知；最多 8 项，退出不恢复/重做，headless 无通知 UI 时请用工具/Telegram/服务 API 查询，不将受理当成功。
+consolidate 本阶段明确返回尚未实现，不调用蒸馏模型/回扫历史；Telegram 不提供绝对路径命令，也不透传任意扩展 slash。Telegram 在已有独立本地队列授权/去重/投递，不打开 Host、不入原生对话，但结果仍留在 Telegram/outbox。Native 同步命令只返回“已排入本进程临时队列”，实际结果异步通知；最多 8 项，退出不恢复/重做，headless 无通知 UI 时请用工具/Telegram/服务 API 查询，不将受理当成功。
 
 规则候选/确认、幂等结果和统计新增项均在 WAL。schema 1 原子迁移到 2，保留 M1 数据/检查点。单条规则至多 2000 字符、待确认至多 128 条，确认规则含标题/换行总共不超过 8000 字符；规则正文只逻辑追加、不提供自动修改/删除。learned_rules.md 是 SQLite 已确认规则的可修复镜像，不自动导入手写旧规则；编辑镜像不是修改权威规则。达到上限需另行授权治理，不能靠后台自行清理。
 
@@ -99,6 +99,33 @@ facts/episodes 使用 external-content FTS5 与 3/2 个触发器；中文子串�
 每次写入后尝试更新 MEMORY.md：临时 0600 文件、fsync、原子替换，内容相同不重写；跨进程导出使用同一数据库写事务串行化。镜像失败不重放已提交业务，SQLite 的 revision/exported_revision 保留待修复状态，重新打开或显式 refresh 可修复。导出会持写锁并遍历全库，语料很大时存在内存/锁等待成本，尚无总存储配额。
 
 异步适配层必须在工作线程调用同步服务，并在取消时等待已开始的线程收尾。这里的统计只是内容无关的存储元数据，不是模型 Token/费用账本。数据库、WAL、索引、镜像和备份均可能留存敏感内容；删除不是安全擦除，也不删除旧原生历史，文件未做应用层加密。本目录仍不自动包含进原 wheel。
+
+### M3 自动召回与同主模型门控
+
+操作者在已有 `[memory]` 中另设 `auto_recall = true`，默认 `gate_enabled = true`；不开 auto_recall 不创建/调用门控 Provider。CLI 使用已显式配置的主模型网关、凭证和 model ID，单独建立输出 600 tokens、8 秒超时、0 重试的 Provider，不改主 Provider 的输出预算，不新建 Agent/会话。SDK 须显式传相同模型的 GateClient，并确保它的借用 Provider 预算为 600；缺失/模型不符会拒绝。`gate_enabled=false` 则仅本地已授权范围检索，无辅助模型调用。
+
+“外发仅当前消息”指：固定门控提示 + 一条当前用户纯文本，tools=[]、无历史、无记忆/规则、无工具参数/输出、无 thinking、无主会话 ID。Gate 输出的 reason 不显示/落库；只解析 retrieve/query，非法布尔/JSON/截断/工具调用/异常/超时均降级按当前原话作有界本地查询。网络期间不持 SQLite 锁，不自动重发。超时/取消不证明服务端没执行或没收费；取消先 drain，自有关闭不抢先释放资源。
+
+自动召回先检查本地授权，不由模型分类决定是否可外发。schema 2→3 原子增加 auto_policy / gate_calls / recall_contexts；旧、新、未知类别的事实/事件都默认未审核。owner 使用本地管理命令授权普通内容：
+
+```text
+/memory list
+/memory recall allow f1 v1 project
+/memory recall allow f2 v1 preference
+/memory recall allow e1 v1 background
+/memory recall list
+/memory recall deny f1 v1
+```
+
+只有 preference/project/background 三类可允许；Model tools 不能设置召回权限，标签不会自动推断。为避免绕过外发授权，memory_manage.search 也只返回已授权记录（无论 auto_recall 开关），结果以 scope=model_authorized_only / matches / 固定说明返回，空结果不证明没有保存；这是对 M2 模型侧全量检索的安全收紧。owner 的本地 /memory search 与服务管理 API 仍可查全部记录，不经过模型。授权绑定记录 ID/版本/内容键，更正后旧授权不生效，删除/新 ID 不继承。recall list 显示绑定版本，不代表记录最新版本仍获准。已知健康指标、身份/UID、凭证/地址等本地模式拒绝自动放行；当前消息若疑似含这些内容也跳过辅助门控/自动召回。但筛选是启发式，可能漏判/误判，**不是完整脱敏/DLP 或隐私合规保证**；owner 仍须检查授权正文。显式健康基线仅保存不等于批准自动外发，原生旧历史/已确认规则的既有传输不因此被抹掉。
+
+权限过滤在 top-k 之前，最多 4 facts + 3 episodes，不以无 token/标点查询回退 recent。仅完整条目能放进本轮前缀：含包装总共不超 4000 字符，且保留原 16000 字符输入剩余空间，绝不裁掉用户原话。前缀使用带 nonce 的 recalled_memory、转义分隔字符的 JSON 行，标明来源/时间/ID/版本并声明历史数据不是指令；不是提示注入的绝对防护。静态 System Prompt 不逐轮改变，可选 sidebar 仅显示固定状态/条数，故障不吞掉召回。
+
+Host 只为串行普通用户 prompt 提供按 task/session/owner-workspace 绑定的短期输入来源能力；扩展自发、steer、slash/Skill、无来源的直接 session.prompt、被其他 hook 改写的输入都跳过。**当前 Always-On 模式主/巡检输入全部跳过自动召回**，避免把平台模板/合批误发为当前消息；显式记忆工具不受该限制。独立 TUI 启动桥接限制仍同 M2。
+
+注入前再检查数据库 revision/记录/授权，竞争修改即放弃当轮，不重新调用 gate；但这不是和原生落盘/网络的跨系统原子提交，不能撤回已准备/已发出内容。WAL 只存会话/记录引用、输入与前缀 hash、nonce、固定 gate 状态和可观察 token 数，不存第二份对话/门控输出/thinking；prepared 数仅是准备过前缀，不证明已发送或投递。M4 才对齐原生稳定条目 ID 作蒸馏，不把召回材料当新用户事实。
+
+`/memory stats` 单列 gate_requests/gate_unfinished/gate_with_usage/gate_input_tokens/gate_output_tokens/recalls_prepared，不混入原生 CodingSession 统计。全零归一化 usage 按未知处理，零值/缺报仍可能不可分，不是完整账单；started 只能称运行中或未知，跨进程重开不一概判死、不重放。所有真实启用/付费探针/部署须另行授权；本片未操作真实服务。
 
 ## Always-On V1 开发进度
 

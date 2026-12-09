@@ -13,6 +13,8 @@ from .models import (
     MemoryStats,
     Mutation,
     MutationResult,
+    RecallHits,
+    RecallPolicy,
     Rule,
     RuleProposal,
 )
@@ -34,6 +36,8 @@ __all__ = [
     "MemoryStats",
     "Mutation",
     "MutationResult",
+    "RecallHits",
+    "RecallPolicy",
     "Rule",
     "RuleProposal",
     "SqliteEpisodeStore",

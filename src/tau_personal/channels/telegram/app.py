@@ -39,6 +39,7 @@ from tau_personal.runtime.memory_commands import (
     failure_text,
     parse_command,
 )
+from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_runtime import MemoryRuntime
 from tau_personal.runtime.session_listing import list_sessions_text
 from tau_personal.runtime.timers import TimerLoop, WaitFn, iso_utc, wait_any
@@ -75,6 +76,7 @@ class Application:
         event_factory: EventFactory | None = None,
         wait_fn: WaitFn = wait_any,
         batch_wait: float = 3.0,
+        gate: GateClient | None = None,
     ) -> None:
         if any(type(v) is not int or v <= 0 for v in (user_id, chat_id)):
             raise ValueError("Explicit owner/private chat required")
@@ -82,6 +84,14 @@ class Application:
             not settings.alwayson_enabled and event_factory is not None
         ):
             raise ValueError("Use a mode-aware factory only with always-on enabled")
+        if (
+            settings.memory
+            and settings.memory.auto_recall
+            and settings.memory.gate_enabled
+            and (gate is None or gate.model != settings.model)
+        ):
+            raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        self.gate = gate
         self.settings, self.provider, self.peer = settings, provider, peer
         self.user_id, self.chat_id = user_id, chat_id
         self.clock = clock
@@ -111,11 +121,12 @@ class Application:
             session_id=self.store.current_session,
             fresh=self.store.current_session is None and self.store.patrol_session is not None,
             memory=self.memory,
+            gate=self.gate,
         )
 
     async def _resume_host(self, native_id: str) -> CodingSessionHost:
         return await CodingSessionHost.open(
-            self.settings, self.provider, session_id=native_id, memory=self.memory
+            self.settings, self.provider, session_id=native_id, memory=self.memory, gate=self.gate
         )
 
     def _now(self) -> datetime:
@@ -130,6 +141,7 @@ class Application:
             fresh=native_id is None,
             alwayson=self.alwayson,
             memory=self.memory,
+            gate=self.gate,
         )
 
     def _timer_capacity(self) -> bool:
@@ -389,8 +401,20 @@ class Application:
             else "关闭；已有任务未删除。"
         )
         text += "\n长期记忆：" + (
-            "已启用，仅显式操作；无自动召回/巩固。" if self.memory is not None else "关闭。"
+            (
+                "已启用自动召回；门控可能增加同主模型费用，无自动巩固。"
+                if self.memory.config.auto_recall
+                else "已启用，仅显式操作；无自动召回/巩固。"
+            )
+            if self.memory is not None
+            else "关闭。"
         )
+        if (
+            self.memory is not None
+            and self.memory.config.auto_recall
+            and self.settings.alwayson_enabled
+        ):
+            text += "\n主动模式的主/巡检模板输入暂不自动召回。"
         if self.timer_loop is not None and self.timer_loop.blocked:
             text += "\n定时入队因队列/投递积压暂缓；不会忙循环或补发历史风暴。"
         if self.last_delivery is not None:

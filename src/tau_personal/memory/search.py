@@ -31,7 +31,20 @@ def _cjk_contains(query: str, columns: tuple[str, ...]) -> tuple[str, list[str]]
     return " OR ".join(clauses), [term for term in terms for _column in columns]
 
 
-def candidates(query: str, *, episode: bool, top_k: int) -> tuple[str, list[str | int]]:
+def policy_predicate(episode: bool) -> str:
+    kind = "episode" if episode else "fact"
+    version = "1" if episode else "f.version"
+    key = "f.summary_key" if episode else "f.content_key"
+    return (
+        "EXISTS(SELECT 1 FROM auto_policy p WHERE p.kind='" + kind + "' AND p.item_id=f.id "
+        f"AND p.version={version} AND p.content_key={key} AND p.allowed=1 "
+        "AND p.category IN ('preference','project','background'))"
+    )
+
+
+def candidates(
+    query: str, *, episode: bool, top_k: int, automatic: bool = False
+) -> tuple[str, list[str | int]]:
     positive(top_k, 200)
     fts = _fts_query(query)
     table = "episodes" if episode else "facts"
@@ -43,7 +56,9 @@ def candidates(query: str, *, episode: bool, top_k: int) -> tuple[str, list[str 
     sql = (
         f"WITH matches AS (SELECT rowid, rank FROM {table}_fts WHERE {table}_fts MATCH ?) "
         f"SELECT f.* FROM {table} f LEFT JOIN matches m ON m.rowid=f.id "
-        f"WHERE {where} ORDER BY {order} LIMIT ?"
+        f"WHERE ({where}) "
+        + ("AND " + policy_predicate(episode) + " " if automatic else "")
+        + f"ORDER BY {order} LIMIT ?"
     )
     parameters.append(top_k)
     return sql, parameters

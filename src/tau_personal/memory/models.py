@@ -109,6 +109,12 @@ class MemoryStats:
     rules: int = 0
     pending_rules: int = 0
     mutations: int = 0
+    gate_requests: int = 0
+    gate_unfinished: int = 0
+    gate_with_usage: int = 0
+    gate_input_tokens: int = 0
+    gate_output_tokens: int = 0
+    recalls_prepared: int = 0
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,8 @@ class Mutation:
     version: int | None = None
     subject: str = field(default="", repr=False)
     content: str = field(default="", repr=False)
+    category: str = ""
+    recall_allowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,22 @@ class MutationResult:
     version: int
     changed: bool
     replayed: bool = False
+
+
+@dataclass(frozen=True)
+class RecallHits:
+    revision: int
+    facts: tuple[Fact, ...] = field(repr=False)
+    episodes: tuple[Episode, ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class RecallPolicy:
+    kind: str
+    id: int
+    version: int
+    category: str
+    allowed: bool
 
 
 @dataclass(frozen=True)

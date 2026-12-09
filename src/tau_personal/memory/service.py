@@ -35,6 +35,7 @@ from .models import (
     positive,
     text,
 )
+from .recall import RecallStore
 from .search import _fts_query, candidates
 
 
@@ -283,6 +284,7 @@ class MemoryService:
         self._db = MemoryDatabase(config)
         self.facts = SqliteFactStore(self)
         self.episodes = SqliteEpisodeStore(self)
+        self.recall = RecallStore(self)
         self._refresh_best_effort()
 
     def close(self) -> None:
@@ -324,6 +326,20 @@ class MemoryService:
                     "SELECT count(*) FROM rule_proposals WHERE status='pending'"
                 ).fetchone()[0],
                 mutations=conn.execute("SELECT count(*) FROM mutations").fetchone()[0],
+                gate_requests=conn.execute("SELECT count(*) FROM gate_calls").fetchone()[0],
+                gate_unfinished=conn.execute(
+                    "SELECT count(*) FROM gate_calls WHERE status='started'"
+                ).fetchone()[0],
+                gate_with_usage=conn.execute(
+                    "SELECT count(*) FROM gate_calls WHERE input_tokens IS NOT NULL"
+                ).fetchone()[0],
+                gate_input_tokens=conn.execute(
+                    "SELECT coalesce(sum(input_tokens),0) FROM gate_calls"
+                ).fetchone()[0],
+                gate_output_tokens=conn.execute(
+                    "SELECT coalesce(sum(output_tokens),0) FROM gate_calls"
+                ).fetchone()[0],
+                recalls_prepared=conn.execute("SELECT count(*) FROM recall_contexts").fetchone()[0],
             )
 
     def rules(self) -> tuple[Rule, ...]:
@@ -350,7 +366,12 @@ class MemoryService:
         request = governance.normalize(request)
         if key is not None:
             key = text(key, 256)
-        payload_hash = _hash(asdict(request))
+        payload = asdict(request)
+        if request.action != "set_recall":
+            # Preserve existing schema-2 mutation identities after adding fields.
+            payload.pop("category")
+            payload.pop("recall_allowed")
+        payload_hash = _hash(payload)
         with self._db.transaction() as conn:
             prior = (
                 conn.execute("SELECT * FROM mutations WHERE key=?", (key,)).fetchone()

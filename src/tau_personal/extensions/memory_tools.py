@@ -23,9 +23,12 @@ from tau_coding.extensions import ExtensionAPI
 from tau_coding.extensions.api import (
     ExtensionCommandContext,
     ExtensionContext,
+    InputEvent,
+    InputHookResult,
     ToolResultHookEvent,
     ToolResultHookResult,
 )
+from tau_personal.memory import MemoryService
 from tau_personal.memory.models import MemoryCode, MemoryFailure, Mutation
 from tau_personal.runtime.memory_commands import (
     USAGE,
@@ -34,6 +37,7 @@ from tau_personal.runtime.memory_commands import (
     failure_text,
     parse_command,
 )
+from tau_personal.runtime.memory_recall import recall, trusted_turn
 from tau_personal.runtime.memory_runtime import current_binding
 
 TOOL_NAMES = frozenset({"memory_save", "memory_manage", "memory_add_rule"})
@@ -42,6 +46,10 @@ SAVE_RULE = (
     "规则工具只产生候选，必须由 owner 用 /memory confirm p编号 确认。"
     "不得自动保存瞬时健康指标、UID 名单、凭证或工具原文；长期健康基线仅显式保存。"
     "本地保存不等于保密：工具结果会进入当前模型与原生历史。规则不能覆盖安全要求。"
+    "新记忆与更正后内容默认不自动外发；owner 须本地 /memory recall allow f编号 v版本 "
+    "project（或 preference/background）授权。模型不得自行授予召回权限。"
+    "memory_manage.search 也仅返回获准外发的记录；未命中不证明没保存，"
+    "请 owner 本地 /memory search 核对。"
 )
 
 
@@ -119,19 +127,23 @@ def setup(tau: ExtensionAPI) -> None:
                         query = arguments.get("query", "")
                         if not isinstance(query, str) or not query.strip():
                             raise MemoryFailure(MemoryCode.INVALID)
-                        value = await binding.runtime.call(
-                            lambda service: json.dumps(
-                                [
-                                    asdict(item)
-                                    for item in (
-                                        service.facts.search_with_ids(query)
-                                        if kind == "fact"
-                                        else service.episodes.search_with_ids(query)
-                                    )
-                                ],
+
+                        def search(service: MemoryService) -> str:
+                            hits = service.recall.search(query, facts_limit=8, episodes_limit=8)
+                            items = hits.facts if kind == "fact" else hits.episodes
+                            return json.dumps(
+                                {
+                                    "scope": "model_authorized_only",
+                                    "matches": [asdict(item) for item in items],
+                                    "notice": (
+                                        "未展示未授权记录；空结果不证明本地没有保存，"
+                                        "请 owner 本地 /memory search 核对。"
+                                    ),
+                                },
                                 ensure_ascii=False,
                             )
-                        )
+
+                        value = await binding.runtime.call(search)
                         return AgentToolResult(content=[TextContent(text=cap_result(value))])
                     id, version = arguments.get("id"), arguments.get("version")
                     if type(id) is not int or kind == "fact" and type(version) is not int:
@@ -235,6 +247,53 @@ def setup(tau: ExtensionAPI) -> None:
             return ToolResultHookResult(content=cap_result(event.result.text))
         return None
 
+    async def on_input(event: object, context: ExtensionContext) -> InputHookResult:
+        if (
+            not isinstance(event, InputEvent)
+            or event.source != "interactive"
+            or event.streaming_behavior is not None
+            or not active
+            or not binding.runtime.config.auto_recall
+            or not trusted_turn(event.text)
+            or event.text.lstrip().startswith("/")
+        ):
+            return InputHookResult()
+        try:
+            if (
+                context.cwd.resolve() != binding.runtime.config.scope.workspace
+                or not context.session_id
+            ):
+                return InputHookResult()
+            if not trusted_turn(
+                event.text,
+                session_id=context.session_id,
+                scope_key=binding.runtime.config.scope.key,
+            ):
+                return InputHookResult()
+            result = await recall(binding.runtime, binding.gate, context.session_id, event.text)
+            # Validate generation again after awaits. A broken sidebar must not
+            # discard a successfully prepared recall or leak its contents.
+            _ = context.session_id
+            if not trusted_turn(event.text):
+                return InputHookResult()
+            with suppress(Exception):
+                if context.ui.sidebar.supported:
+                    context.ui.sidebar.set_section(
+                        "memory",
+                        title="Memory",
+                        content=(
+                            f"本轮召回：{result.status}；"
+                            f"事实 {result.facts} / 事件 {result.episodes}。"
+                        ),
+                    )
+            if result.text is not None:
+                return InputHookResult(action="transform", text=result.text)
+        except Exception:
+            # Retrieval is auxiliary. Never emit exception/body/query/thinking.
+            return InputHookResult()
+        return InputHookResult()
+
+    tau.on("input", on_input)
     tau.register_command(
         "memory", command, description="显式本地记忆操作；异步完成通知", usage=USAGE
     )

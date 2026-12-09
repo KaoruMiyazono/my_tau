@@ -100,7 +100,14 @@ def test_v1_migration_preserves_data_checkpoint_and_ftss(config):
         service.facts.add("p", "old fact")
         service.initialize_session("s", "boundary")
     with sqlite3.connect(config.db_path) as conn:
-        for table in ("mutations", "rule_proposals", "rules"):
+        for table in (
+            "recall_contexts",
+            "gate_calls",
+            "auto_policy",
+            "mutations",
+            "rule_proposals",
+            "rules",
+        ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("UPDATE meta SET value='1' WHERE key='schema'")
     with MemoryService(config) as service:
@@ -108,14 +115,21 @@ def test_v1_migration_preserves_data_checkpoint_and_ftss(config):
         assert service.checkpoint("s").last_entry_id == "boundary"
         assert service.stats().rules == 0
     with sqlite3.connect(config.db_path) as conn:
-        assert conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0] == "2"
+        assert conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0] == "3"
 
 
 def test_v1_migration_failure_rolls_back(config, monkeypatch):
     with MemoryService(config):
         pass
     with sqlite3.connect(config.db_path) as conn:
-        for table in ("mutations", "rule_proposals", "rules"):
+        for table in (
+            "recall_contexts",
+            "gate_calls",
+            "auto_policy",
+            "mutations",
+            "rule_proposals",
+            "rules",
+        ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("UPDATE meta SET value='1' WHERE key='schema'")
     monkeypatch.setattr(db_module, "_M2_SCHEMA", (*db_module._M2_SCHEMA, "BAD SQL"))

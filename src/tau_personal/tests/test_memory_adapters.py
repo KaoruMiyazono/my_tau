@@ -61,10 +61,17 @@ async def test_real_native_tools_rules_static_prompt_and_sync_command(tmp_path):
                 )
             ).text
         )
+        await host.memory.call(
+            lambda service: service.mutate(
+                Mutation(
+                    "set_recall", id=saved["id"], version=1, category="project", recall_allowed=True
+                )
+            )
+        )
         search = await tools["memory_manage"].execute(
             "search", {"action": "search", "query": "SQLite"}
         )
-        assert json.loads(search.text)[0]["id"] == saved["id"]
+        assert json.loads(search.text)["matches"][0]["id"] == saved["id"]
         result = await tools["memory_add_rule"].execute("rule", {"rule": "优先使用合成测试"})
         assert "尚未生效" in result.text
         assert "优先使用合成测试" not in host.session.system_prompt

@@ -57,7 +57,7 @@ def load_config(path: Path) -> Config:
             "alwayson_timezone",
         },
         "collector": {"enabled", "entrypoint", "config_file"},
-        "memory": {"enabled", "root", "owner"},
+        "memory": {"enabled", "root", "owner", "auto_recall", "gate_enabled"},
         "resources": {
             "trust_project",
             "skills_enabled",
@@ -185,6 +185,12 @@ def load_config(path: Path) -> Config:
         location(text("memory", "root"), "memory.root") if "root" in memory_table else None
     )
     memory_owner = text("memory", "owner") if "owner" in memory_table else None
+    auto_recall = memory_table.get("auto_recall", False)
+    gate_enabled = memory_table.get("gate_enabled", True)
+    if type(auto_recall) is not bool or auto_recall and not memory_enabled:
+        raise ConfigError("memory.auto_recall", Reason.INVALID)
+    if type(gate_enabled) is not bool:
+        raise ConfigError("memory.gate_enabled", Reason.INVALID)
     memory = None
     if memory_enabled:
         if memory_root is None or memory_owner is None:
@@ -197,7 +203,13 @@ def load_config(path: Path) -> Config:
         ):
             raise ConfigError("memory.root", Reason.INVALID)
         try:
-            memory = MemoryConfig(memory_root, MemoryScope(memory_owner, cwd), enabled=True)
+            memory = MemoryConfig(
+                memory_root,
+                MemoryScope(memory_owner, cwd),
+                enabled=True,
+                auto_recall=auto_recall,
+                gate_enabled=gate_enabled,
+            )
         except MemoryFailure:
             raise ConfigError("memory", Reason.INVALID) from None
     settings = HostSettings(

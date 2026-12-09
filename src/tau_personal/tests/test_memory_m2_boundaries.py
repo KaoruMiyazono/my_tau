@@ -10,7 +10,7 @@ import pytest
 from tau_agent.messages import ToolCall, ToolResultMessage
 from tau_ai import FakeProvider
 from tau_personal.channels.telegram.app import Application
-from tau_personal.memory import MemoryFailure, MemoryService
+from tau_personal.memory import MemoryFailure, MemoryService, Mutation
 from tau_personal.runtime import memory_runtime
 from tau_personal.runtime.host import CodingSessionHost
 from tau_personal.runtime.memory_runtime import MemoryRuntime
@@ -130,8 +130,19 @@ async def test_native_tool_result_hook_caps_aggregate_output(tmp_path):
     )
     host = await CodingSessionHost.open(memory_settings(tmp_path), provider)
     try:
-        await host.memory.call(lambda service: service.facts.add("first", "shared " + "x" * 15000))
-        await host.memory.call(lambda service: service.facts.add("second", "shared " + "y" * 15000))
+        for subject, marker in (("first", "x"), ("second", "y")):
+            item = await host.memory.call(
+                lambda service, subject=subject, marker=marker: service.facts.add(
+                    subject, "shared " + marker * 15000
+                )
+            )
+            await host.memory.call(
+                lambda service, item=item: service.mutate(
+                    Mutation(
+                        "set_recall", id=item.id, version=1, category="project", recall_allowed=True
+                    )
+                )
+            )
         assert (await host.execute("prompt", "搜索 shared（合成）")).ok
         results = [
             message for message in host.session.messages if isinstance(message, ToolResultMessage)

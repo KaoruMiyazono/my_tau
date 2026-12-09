@@ -65,6 +65,19 @@ _M2_SCHEMA = (
 )
 
 
+_M3_SCHEMA = (
+    "CREATE TABLE auto_policy(kind TEXT NOT NULL CHECK(kind IN ('fact','episode')), "
+    "item_id INTEGER NOT NULL, version INTEGER NOT NULL, content_key TEXT NOT NULL, "
+    "category TEXT NOT NULL, allowed INTEGER NOT NULL CHECK(allowed IN (0,1)), "
+    "PRIMARY KEY(kind,item_id))",
+    "CREATE TABLE gate_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+    "status TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, created_at TEXT NOT NULL)",
+    "CREATE TABLE recall_contexts(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+    "input_hash TEXT NOT NULL, prefix_hash TEXT NOT NULL, items TEXT NOT NULL, "
+    "status TEXT NOT NULL DEFAULT 'prepared')",
+)
+
+
 def storage_failure(error: sqlite3.Error) -> MemoryFailure:
     code = getattr(error, "sqlite_errorcode", 0) or 0
     return MemoryFailure(
@@ -149,7 +162,7 @@ class MemoryDatabase:
                         [("schema", "1"), ("scope", config.scope.binding)],
                     )
                 meta = dict(connection.execute("SELECT key,value FROM meta"))
-                if meta.get("schema") not in {"1", "2"}:
+                if meta.get("schema") not in {"1", "2", "3"}:
                     raise MemoryFailure(MemoryCode.SCHEMA)
                 if meta.get("scope") != config.scope.binding:
                     raise MemoryFailure(MemoryCode.SCOPE_MISMATCH)
@@ -158,6 +171,10 @@ class MemoryDatabase:
                         connection.execute(statement)
                     connection.execute("UPDATE meta SET value='2' WHERE key='schema'")
                     connection.execute("UPDATE state SET exported_revision=-1 WHERE id=1")
+                if meta["schema"] in {"1", "2"}:
+                    for statement in _M3_SCHEMA:
+                        connection.execute(statement)
+                    connection.execute("UPDATE meta SET value='3' WHERE key='schema'")
         except (sqlite3.Error, OSError) as error:
             self.close()
             if isinstance(error, sqlite3.Error):

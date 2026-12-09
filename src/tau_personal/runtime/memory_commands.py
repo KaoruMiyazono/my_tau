@@ -12,7 +12,9 @@ USAGE = (
     "/memory save 主题 | 正文\n"
     "/memory delete f编号 v版本（或 e编号）\n"
     "/memory rule 单行规则（仅候选）| confirm p编号 | cancel p编号\n"
-    "/memory consolidate：本阶段未配置小模型，不执行。"
+    "/memory recall list | allow f编号 v版本 project（或 preference/background）"
+    "| deny f编号 v版本\n"
+    "/memory consolidate：本阶段未实现自动巩固，不执行。"
 )
 RESULT_CHARS = 24000
 
@@ -42,6 +44,30 @@ def parse_command(value: str) -> MemoryCommand:
         return MemoryCommand(action)
     if action == "search" and argument and len(argument) <= 4000:
         return MemoryCommand(action, argument)
+    if action == "recall" and argument == "list":
+        return MemoryCommand("recall_list")
+    if action == "recall":
+        match = re.fullmatch(
+            r"(allow|deny) ([fe])([1-9][0-9]{0,18}) v([1-9][0-9]{0,18})"
+            r"(?: (preference|project|background))?",
+            argument,
+        )
+        if not match:
+            raise MemoryFailure(MemoryCode.INVALID)
+        mode, kind, ident, version, category = match.groups()
+        if (mode == "allow") != (category is not None):
+            raise MemoryFailure(MemoryCode.INVALID)
+        return MemoryCommand(
+            action,
+            mutation=Mutation(
+                "set_recall",
+                kind="fact" if kind == "f" else "episode",
+                id=int(ident),
+                version=int(version),
+                category=category or "unreviewed",
+                recall_allowed=mode == "allow",
+            ),
+        )
     if action == "save" and "|" in argument:
         subject, content = argument.split("|", 1)
         return MemoryCommand(action, mutation=Mutation("save", subject=subject, content=content))
@@ -81,9 +107,17 @@ def execute_command(service: MemoryService, command: MemoryCommand, *, key: str)
                 f"\n候选 p{result.id}：{command.mutation.content}"
                 f"\n尚未生效；请核对后 /memory confirm p{result.id}。"
             )
+        if command.action == "recall":
+            body += (
+                "\n召回授权按版本绑定；允许的内容可送入主模型并保留在原生历史。更正后需重新授权。"
+            )
         if command.action == "confirm":
             body += "\n规则已确认；重新准备会话后静态加载，不会热改当前 System Prompt。"
         return cap_result(body)
+    if command.action == "recall_list":
+        return cap_result(
+            json.dumps([asdict(item) for item in service.recall.policies()], ensure_ascii=False)
+        )
     if command.action == "list":
         rows = [
             f"f{item.id} v{item.version} [{item.subject}] {item.content}"
@@ -109,7 +143,7 @@ def execute_command(service: MemoryService, command: MemoryCommand, *, key: str)
         pending = "\n".join(f"p{item.id} 待确认：{item.rule}" for item in service.proposals())
         return cap_result(service.rules_text() + "\n" + pending)
     if command.action == "consolidate":
-        return "未配置小模型，本阶段未执行巩固；没有模型请求或历史回扫。"
+        return "本阶段未实现自动巩固；没有蒸馏模型请求或历史回扫。"
     raise MemoryFailure(MemoryCode.INVALID)
 
 

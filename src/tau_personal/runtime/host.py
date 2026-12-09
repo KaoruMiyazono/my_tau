@@ -31,6 +31,8 @@ from tau_personal.runtime.diagnostics import (
     model_diagnostic,
 )
 from tau_personal.runtime.health_prompt import load_health_prompt
+from tau_personal.runtime.memory_gate import GateClient
+from tau_personal.runtime.memory_recall import user_turn
 from tau_personal.runtime.memory_runtime import MemoryBinding, MemoryRuntime, memory_environment
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
@@ -118,6 +120,7 @@ class CodingSessionHost:
         *,
         alwayson: AlwaysOnBinding | None = None,
         memory: MemoryRuntime | None = None,
+        gate: GateClient | None = None,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
@@ -126,6 +129,14 @@ class CodingSessionHost:
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.BINDING))
         self.memory = memory or (MemoryRuntime(settings.memory) if settings.memory else None)
         self._owns_memory = memory is None and self.memory is not None
+        if (
+            settings.memory
+            and settings.memory.auto_recall
+            and settings.memory.gate_enabled
+            and (gate is None or gate.model != settings.model)
+        ):
+            raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        self.gate = gate
         self.settings = settings
         self.provider = provider
         self.paths = settings.tau_paths
@@ -145,10 +156,11 @@ class CodingSessionHost:
         fresh: bool = False,
         alwayson: AlwaysOnBinding | None = None,
         memory: MemoryRuntime | None = None,
+        gate: GateClient | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
-        host = cls(settings, provider, alwayson=alwayson, memory=memory)
+        host = cls(settings, provider, alwayson=alwayson, memory=memory, gate=gate)
         try:
             if host.memory is not None:
                 await host.memory.start()
@@ -288,7 +300,9 @@ class CodingSessionHost:
 
     async def _prepare_native(self, config: CodingSessionConfig) -> PreparedCodingSession:
         memory_binding = (
-            MemoryBinding(self.memory, await self.memory.call(lambda service: service.rules_text()))
+            MemoryBinding(
+                self.memory, await self.memory.call(lambda service: service.rules_text()), self.gate
+            )
             if self.memory is not None
             else None
         )
@@ -365,15 +379,22 @@ class CodingSessionHost:
             last: AssistantMessage | None = None
             # Native prompt is an async generator, annotated upstream as AsyncIterator.
             events = cast(AsyncGenerator[CodingSessionEvent, None], self.session.prompt(text))
-            async with aclosing(events) as stream:
-                async for event in stream:
-                    progress = native_progress(event)
-                    if on_progress is not None and progress is not None:
-                        on_progress(progress)
-                    if isinstance(event, MessageEndEvent) and isinstance(
-                        event.message, AssistantMessage
-                    ):
-                        last = event.message
+            # Active-mode input may be a platform template/merged event, not raw
+            # human text. Until its ingress supplies provenance, skip auto recall.
+            with user_turn(
+                text if not self.settings.alwayson_enabled else None,
+                session_id=self.session.session_id,
+                scope_key=self.memory.config.scope.key if self.memory else None,
+            ):
+                async with aclosing(events) as stream:
+                    async for event in stream:
+                        progress = native_progress(event)
+                        if on_progress is not None and progress is not None:
+                            on_progress(progress)
+                        if isinstance(event, MessageEndEvent) and isinstance(
+                            event.message, AssistantMessage
+                        ):
+                            last = event.message
             await self._refresh_preview(self.session)
             if last is None:
                 return RunResult(

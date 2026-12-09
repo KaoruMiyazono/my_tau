@@ -84,6 +84,8 @@ CONFIG_FIELDS = frozenset(
         "memory.enabled",
         "memory.root",
         "memory.owner",
+        "memory.auto_recall",
+        "memory.gate_enabled",
         "collector.enabled",
         "collector.entrypoint",
         "collector.config_file",
