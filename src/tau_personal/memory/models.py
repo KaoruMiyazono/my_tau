@@ -1,0 +1,108 @@
+"""Channel-neutral records and content-free failures; no Agent/UI dependencies."""
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class MemoryCode(StrEnum):
+    DISABLED = "disabled"
+    INVALID = "invalid"
+    UNSAFE_PATH = "unsafe_path"
+    SCOPE_MISMATCH = "scope_mismatch"
+    SCHEMA = "unsupported_schema"
+    FTS = "fts5_unavailable"
+    STORAGE = "storage"
+    BUSY = "busy"
+    CONFLICT = "conflict"
+    CLOSED = "closed"
+
+
+class MemoryFailure(Exception):
+    def __init__(self, code: MemoryCode) -> None:
+        self.code = code
+        super().__init__(f"memory:{code.value}")
+
+
+def text(value: str, maximum: int = 16000) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum or "\x00" in value:
+        raise MemoryFailure(MemoryCode.INVALID)
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise MemoryFailure(MemoryCode.INVALID) from None
+    return value.strip()
+
+
+def positive(value: int, maximum: int = 2**63 - 1) -> int:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise MemoryFailure(MemoryCode.INVALID)
+    return value
+
+
+def nonnegative(value: int) -> int:
+    if type(value) is not int or not 0 <= value < 2**63 - 1:
+        raise MemoryFailure(MemoryCode.INVALID)
+    return value
+
+
+@dataclass(frozen=True)
+class Fact:
+    id: int
+    subject: str = field(repr=False)
+    content: str = field(repr=False)
+    source: str
+    version: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Episode:
+    id: int
+    happened_at: str
+    summary: str = field(repr=False)
+    source: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class FactInput:
+    subject: str = field(repr=False)
+    content: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class EpisodeInput:
+    happened_at: str
+    summary: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    session_id: str = field(repr=False)
+    boundary_entry_id: str | None = field(repr=False)
+    last_entry_id: str | None = field(repr=False)
+    version: int
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    batch_id: str
+    facts_added: int
+    episodes_added: int
+    checkpoint_version: int
+    revision: int
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class MemoryStats:
+    facts: int
+    episodes: int
+    sessions: int
+    batches: int
+    processed_entries: int
+    suppressions: int
+    revision: int
+    exported_revision: int
+    mirror_pending: bool

@@ -24,6 +24,7 @@ src/tau_personal/
   application/              # CLI、显式配置、启动资源
   runtime/                  # native host、单 owner Worker、采集子进程/服务监督
   channels/telegram/        # 授权、HTTP、SQLite 渠道投递
+  memory/                   # 通道无关 SQLite 记忆服务（分片接入中）
   examples/                 # 公开配置示例
   extensions/               # 原生 ExtensionAPI 装配的只读腕表领域工具
   prompts/                  # 显式配置加载的中文健康人格 Markdown
@@ -43,6 +44,24 @@ src/tau_personal/
 5. **S5**：离线端到端和故障验收、完整回归、使用文档。
 
 每步执行前说明目标，每步写 `dev-notes/NNN-*.md`，验证后独立本地提交。新分支不自动推送；用户明确要求的旧成果同步已经完成。
+
+## 本地记忆：M1 存储检索已实现，尚未接入 Agent
+
+批准方案见 [033](dev-notes/033-memory-proposal-pending-review.md)，M1 记录见 [034](dev-notes/034-memory-storage-and-retrieval.md)。核心位于 `memory/`，不依赖 Telegram/TUI 业务、Provider 或模型调用，返回 `Fact` / `Episode` / `Checkpoint` / `BatchResult` / `MemoryStats` 等结构化数据，供原生 Extension、Telegram 和未来 Web 薄适配复用。
+
+本片只有服务层：**未注册工具、hooks、命令或 TOML 开关，未读取旧历史，不会随现有 Bot 自动建立数据库**。`MemoryConfig.enabled` 默认 false，必须显式启用并指定共享根、owner 与 workspace。小模型仍未选定；不继承主 Key，不调用门控或蒸馏服务。未来记忆启用与 Always-On 开关独立。
+
+相同共享根 + owner + 规范化 workspace 路径定位同一 `<root>/<scope SHA256>/memory.db`。所有前端必须采用一致的共享根和 owner 映射；不同工作区/owner 分库，并验证库内绑定。owner 来自受信授权映射，不能直接信任 Web 请求体或自动取 Bot ID。此层不是身份认证或 OS 沙箱；移动 workspace 会形成新范围，不自动搬迁旧库。
+
+SQLite WAL / FULL / 3000ms busy timeout，单服务线程锁保护连接；跨进程依靠数据库事务而非 Python 内存。适用于**同机本地文件系统**，不是跨机器/NFS 共享数据库方案。竞争超时返回固定 `memory:busy`，不自动重做业务。首次 WAL 模式切换仅作有界安全重试。
+
+facts/episodes 使用 external-content FTS5 与 3/2 个触发器；中文子串与 FTS 合并排序，英文不泛用前缀；去重查询覆盖全表。正文列只存一份，索引键不额外保存完整规范化正文。治理支持事实版本 CAS、更正/删除指纹抑制、ID 不复用；自动巩固不能恢复被抑制的同 subject（事件为同日期）+ 规范化正文精确指纹，用户显式保存可重新建立。它不保证识别同义改写或阻止模型凭旧上下文复述。
+
+批次原语将 facts/episodes、FTS、来源条目幂等记录与检查点一次提交；初次启用边界持久保存，不用 transcript 下标归零。不记录另一份对话正文。原生分支选择、四轮触发和蒸馏任务尚未实现，不能将这个底座称为已经完成自动记忆。
+
+每次写入后尝试更新 MEMORY.md：临时 0600 文件、fsync、原子替换，内容相同不重写；跨进程导出使用同一数据库写事务串行化。镜像失败不重放已提交业务，SQLite 的 revision/exported_revision 保留待修复状态，重新打开或显式 refresh 可修复。导出会持写锁并遍历全库，语料很大时存在内存/锁等待成本，尚无总存储配额。
+
+异步适配层必须在工作线程调用同步服务，并在取消时等待已开始的线程收尾。这里的统计只是内容无关的存储元数据，不是模型 Token/费用账本。数据库、WAL、索引、镜像和备份均可能留存敏感内容；删除不是安全擦除，也不删除旧原生历史，文件未做应用层加密。本目录仍不自动包含进原 wheel。
 
 ## Always-On V1 开发进度
 
