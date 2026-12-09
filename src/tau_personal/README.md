@@ -49,7 +49,7 @@ src/tau_personal/
 
 批准方案见 [033](dev-notes/033-memory-proposal-pending-review.md)，M1 记录见 [034](dev-notes/034-memory-storage-and-retrieval.md)。核心位于 `memory/`，不依赖 Telegram/TUI 业务、Provider 或模型调用，返回 `Fact` / `Episode` / `Checkpoint` / `BatchResult` / `MemoryStats` 等结构化数据，供原生 Extension、Telegram 和未来 Web 薄适配复用。
 
-M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。M3 门控/召回见 [036](dev-notes/036-memory-gate-and-authorized-recall.md)，M4 批量巩固见 [037](dev-notes/037-memory-batch-consolidation.md)。**记忆、自动召回、自动巩固分别默认关闭，不回扫旧历史**。按用户确认，门控暂用主模型同服务/同模型，额外独立请求可能收费。真实配置本轮未修改。
+M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。M3 门控/召回见 [036](dev-notes/036-memory-gate-and-authorized-recall.md)，M4 批量巩固见 [037](dev-notes/037-memory-batch-consolidation.md)，M5 集成验收见 [038](dev-notes/038-memory-integrated-acceptance.md)。**记忆、自动召回、自动巩固分别默认关闭，不回扫旧历史**。按用户确认，门控暂用主模型同服务/同模型，额外独立请求可能收费。真实配置本轮未修改。
 
 在私有配置中可由操作者显式设置（不是运行授权）：
 
@@ -146,6 +146,20 @@ M3 的当前消息门控授权不涵盖批量对话蒸馏。本片只开发、�
 辅助调用前先持久 claim 来源；已开始但失败/取消/超时/解析无效/结果未知的批次不自动重跑。没有安全的到期接管；其来源及之后同分支批次会保守阻塞。当前不提供重试/清除 claim 命令，须先核对再单独设计授权处置，勿手改状态来猜测恢复。已知成功的空结果可推进检查点；网络/解析失败不能冒充空结果。写入前检查源分支/hash 与库 revision，竞争更正/删除即拒绝；facts/episodes、FTS、processed_entries、检查点与 job done 一次提交。Native JSONL/SQLite/网络不跨系统原子，检查不能撤回已经发出的内容，也不保证所有外部修改竞态或跨系统 exactly-once。
 
 关闭会停止新唤醒，等待当前辅助请求收尾，再最多补一个有界残余批次；重复取消也先 drain，再释放借用内存库和 Provider。残余来源元数据持久保留，不宣称全量 flush 或取消即无读取/无收费。`/memory stats` 新增 consolidation_turns_pending / consolidation_jobs / consolidation_unresolved / consolidation_requests / consolidation_with_usage / consolidation_input_tokens / consolidation_output_tokens，独立于门控和主会话统计。requests 是远程请求意图计数，started 可能正在运行或结果未知；归一化全零 usage 记未知，不是完整账单。
+
+### M5 集成验收（离线通过，不代表上线）
+
+M1–M5 的托管 Host/SDK + Telegram 路径已完成离线切片。本片新增 22 项跨阶段测试，不修改实现、真实配置或开关；个人测试 728 通过，全量 2975 通过/2 跳过，Ruff/format、native mypy 与 personal strict mypy 通过。矩阵与剩余边界见 [038](dev-notes/038-memory-integrated-acceptance.md)。
+
+覆盖保存/授权/新会话召回、更正后重新授权、删除后旧 fact 不再注入、虚构未命中、算术/标点降级不取 recent；也覆盖巩固产物默认未审核、模型管理搜索不能绕过授权、同轮门控/召回/巩固不再吞入自身前缀、跨 Bot/SDK 共享与 owner/workspace 隔离、规则候选→人工确认→新会话静态加载、镜像故障修复/篡改不导入、投递未知后不重新运行模型/巩固。旧原生对话中的内容不会因更正/删除而被撤回，独立 episode 也不随 fact 删除自动级联删除。
+
+FakeProvider 的预设回答不是语义验收证据：检查的是实际输入、调用次数、存储/授权/检查点与原生路径；INVENTED 只证明未命中不注入，不证明模型绝不编造；算术对照也不证明真实模型计算正确。已知健康基线仅显式保存且拒绝自动模型召回；owner 本地查询结果仍可经 Telegram 发送，不承诺数据永不离机。
+
+```bash
+PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_acceptance.py src/tau_personal/tests/test_memory_m5_frontends.py
+```
+
+独立原生 TUI/`tau -e` 启动重载桥接、Web 服务、未决巩固 claim 的人工处置入口与存储配额/归档仍未交付；原 wheel 不自动包含本目录。筛选不是完整 DLP，抽取式事实不保证长期语义质量。真实模型/付费/医疗/隐私/生产验收均未做；批量对话外发与真实部署须另外确认，本片未启服务或推送。
 
 ## Always-On V1 开发进度
 
