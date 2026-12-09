@@ -28,7 +28,7 @@ from tau_personal.runtime.turn_prompts import MAX_TURN_CHARS, is_silent, render_
 JobOperation = Operation | QueryOperation
 EventFactory = Callable[[SessionMode, str | None], Awaitable[CodingSessionHost]]
 _AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
-_QUERY_OPERATIONS = frozenset({"watch", "health", "waiting"})
+_QUERY_OPERATIONS = frozenset({"watch", "health", "waiting", "memory"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,8 +132,8 @@ class Worker:
             f"{mid}:ack",
             (
                 (
-                    "已接收，等待本地待办操作；本条不调用模型。"
-                    if kind == "waiting"
+                    "已接收，等待本地操作；本条不调用模型。"
+                    if kind in {"waiting", "memory"}
                     else "已接收，等待本地只读查询；本条请求不调用模型。"
                 )
                 if self.query is not None
@@ -345,27 +345,35 @@ class Worker:
                 status, reply = (
                     "timeout",
                     (
-                        "本地查询超时；已等待读取清理，未调用模型，未自动重查。"
+                        "本地记忆操作超时；已等候清理，可能已提交，请先查询，未自动重做。"
+                        if job.kind == "memory"
+                        else "本地查询超时；已等待读取清理，未调用模型，未自动重查。"
                         if self.query is not None
                         else "操作超时；已等待本地清理。外部效果/用量可能已发生。"
                     ),
                 )
                 self.last_diagnostic = Diagnostic(
                     Stage.REQUEST,
-                    Reason.QUERY_TIMEOUT if self.query is not None else Reason.TIMEOUT,
+                    Reason.QUERY_TIMEOUT
+                    if self.query is not None and job.kind != "memory"
+                    else Reason.TIMEOUT,
                 )
             elif self.active.cancelled():
                 status, reply = (
                     "cancelled",
                     (
-                        "本地查询已取消；已开始的只读读取可能已执行，未调用模型。"
+                        "本地记忆操作已取消；不代表未写入，请先查询，未调用模型。"
+                        if job.kind == "memory"
+                        else "本地查询已取消；已开始的只读读取可能已执行，未调用模型。"
                         if self.query is not None
                         else "操作已取消；这不表示工具未执行或模型未计费。"
                     ),
                 )
                 self.last_diagnostic = Diagnostic(
                     Stage.REQUEST,
-                    Reason.QUERY_CANCELLED if self.query is not None else Reason.CANCELLED,
+                    Reason.QUERY_CANCELLED
+                    if self.query is not None and job.kind != "memory"
+                    else Reason.CANCELLED,
                 )
             else:
                 try:

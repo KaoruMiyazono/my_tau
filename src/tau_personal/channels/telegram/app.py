@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
+from uuid import uuid4
 
 from tau_agent.provider import ModelProvider
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
@@ -30,6 +31,15 @@ from tau_personal.runtime.direct_queries import (
     health_arguments,
 )
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
+from tau_personal.runtime.memory_commands import (
+    USAGE as MEMORY_USAGE,
+)
+from tau_personal.runtime.memory_commands import (
+    execute_command,
+    failure_text,
+    parse_command,
+)
+from tau_personal.runtime.memory_runtime import MemoryRuntime
 from tau_personal.runtime.session_listing import list_sessions_text
 from tau_personal.runtime.timers import TimerLoop, WaitFn, iso_utc, wait_any
 from tau_personal.runtime.waiting import cancel_waiting, format_waiting_text, list_waiting
@@ -39,6 +49,7 @@ HELP = (
     "个人 CodingSession Agent：普通文本交给原生 Tau。\n"
     "/help /status /cancel /new /compact\n"
     "/waiting [cancel t3|m12]：本地查询/取消待办，不调用模型。\n"
+    "/memory list|search|stats|rules：显式本地记忆管理；rule 候选须 confirm p编号。\n"
     "/watch：本地直查采集状态，不调用模型。\n"
     "/health YYYY-MM-DD [用户编号]：本地直查健康摘要，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
@@ -84,6 +95,7 @@ class Application:
         self.timer_loop: TimerLoop | None = None
         self.timer_runner: asyncio.Task[None] | None = None
         self.alwayson: AlwaysOnBinding | None = None
+        self.memory: MemoryRuntime | None = None
         self.event_factory = event_factory or self._open_event_host
         self.wait_fn, self.batch_wait = wait_fn, batch_wait
         self._close_task: asyncio.Task[None] | None = None
@@ -98,10 +110,13 @@ class Application:
             self.provider,
             session_id=self.store.current_session,
             fresh=self.store.current_session is None and self.store.patrol_session is not None,
+            memory=self.memory,
         )
 
     async def _resume_host(self, native_id: str) -> CodingSessionHost:
-        return await CodingSessionHost.open(self.settings, self.provider, session_id=native_id)
+        return await CodingSessionHost.open(
+            self.settings, self.provider, session_id=native_id, memory=self.memory
+        )
 
     def _now(self) -> datetime:
         return datetime.fromtimestamp(self.clock(), UTC)
@@ -114,6 +129,7 @@ class Application:
             session_id=native_id,
             fresh=native_id is None,
             alwayson=self.alwayson,
+            memory=self.memory,
         )
 
     def _timer_capacity(self) -> bool:
@@ -141,6 +157,9 @@ class Application:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         try:
             self.store.recover()
+            if self.settings.memory is not None:
+                self.memory = MemoryRuntime(self.settings.memory)
+                await self.memory.start()
             if self.settings.alwayson_enabled:
                 self.worker = Worker(
                     self.store,
@@ -180,6 +199,24 @@ class Application:
             raise
 
     async def _query(self, kind: QueryOperation, text: str) -> RunResult:
+        if kind == "memory":
+            if self.memory is None:
+                return RunResult(False, "记忆未启用；未调用模型，未创建记忆库。")
+            try:
+                command = parse_command(text)
+                operation_key = "local-command:" + uuid4().hex
+                reply = await self.memory.call(
+                    lambda service: execute_command(service, command, key=operation_key)
+                )
+                return RunResult(
+                    True,
+                    "本地记忆操作；不调用模型/不进入原生对话，结果保留在 Telegram 渠道记录。\n"
+                    + reply,
+                )
+            except Exception as error:
+                return RunResult(
+                    False, failure_text(error), Diagnostic(Stage.MEMORY, Reason.STORAGE)
+                )
         if kind == "waiting":
             assert self.store is not None
             notice = (
@@ -245,7 +282,16 @@ class Application:
                 self.store.advance(uid)
                 return
             kind = base[1:].casefold()
-            if kind == "waiting" and (
+            if kind == "memory":
+                try:
+                    parse_command(args[0] if args else "")
+                except Exception:
+                    if self.store.claim(mid, "unsupported", text) == "new":
+                        self.store.finish(mid, "rejected", MEMORY_USAGE)
+                    self.store.advance(uid)
+                    return
+                text = args[0].strip()
+            elif kind == "waiting" and (
                 not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
             ):
                 text = args[0].strip() if args else ""
@@ -282,11 +328,13 @@ class Application:
                 return
         pending, _ = self.store.counts()
         if (
-            kind in {"watch", "health"} or kind == "prompt" and not self.settings.alwayson_enabled
+            kind in {"watch", "health", "memory"}
+            or kind == "prompt"
+            and not self.settings.alwayson_enabled
         ) and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
-        elif kind in {"watch", "health", "waiting"}:
+        elif kind in {"watch", "health", "waiting", "memory"}:
             self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":
@@ -339,6 +387,9 @@ class Application:
             "已开启（可能有模型用量/Telegram 通知）。"
             if self.settings.alwayson_enabled
             else "关闭；已有任务未删除。"
+        )
+        text += "\n长期记忆：" + (
+            "已启用，仅显式操作；无自动召回/巩固。" if self.memory is not None else "关闭。"
         )
         if self.timer_loop is not None and self.timer_loop.blocked:
             text += "\n定时入队因队列/投递积压暂缓；不会忙循环或补发历史风暴。"
@@ -452,11 +503,15 @@ class Application:
             if self.sender is not None:
                 self.sender.cancel()
                 await asyncio.gather(self.sender, return_exceptions=True)
-            if self.store is not None:
-                try:
-                    self.store.aclose()
-                except Exception as error:
-                    raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
+            try:
+                if self.memory is not None:
+                    await self.memory.aclose()
+            finally:
+                if self.store is not None:
+                    try:
+                        self.store.aclose()
+                    except Exception as error:
+                        raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
 
     async def aclose(self) -> None:
         if self._close_task is None:

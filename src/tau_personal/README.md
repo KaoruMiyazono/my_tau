@@ -45,11 +45,48 @@ src/tau_personal/
 
 每步执行前说明目标，每步写 `dev-notes/NNN-*.md`，验证后独立本地提交。新分支不自动推送；用户明确要求的旧成果同步已经完成。
 
-## 本地记忆：M1 存储检索已实现，尚未接入 Agent
+## 本地记忆：M1/M2 已实现，仅显式操作
 
 批准方案见 [033](dev-notes/033-memory-proposal-pending-review.md)，M1 记录见 [034](dev-notes/034-memory-storage-and-retrieval.md)。核心位于 `memory/`，不依赖 Telegram/TUI 业务、Provider 或模型调用，返回 `Fact` / `Episode` / `Checkpoint` / `BatchResult` / `MemoryStats` 等结构化数据，供原生 Extension、Telegram 和未来 Web 薄适配复用。
 
-本片只有服务层：**未注册工具、hooks、命令或 TOML 开关，未读取旧历史，不会随现有 Bot 自动建立数据库**。`MemoryConfig.enabled` 默认 false，必须显式启用并指定共享根、owner 与 workspace。小模型仍未选定；不继承主 Key，不调用门控或蒸馏服务。未来记忆启用与 Always-On 开关独立。
+M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。**默认关闭，不读旧历史，不自动召回/蒸馏**；小模型仍未选定，不继承主 Key。记忆开关独立于 Always-On。真实配置本轮未修改。
+
+在私有配置中可由操作者显式设置（不是运行授权）：
+
+```toml
+[memory]
+enabled = true
+root = "~/.tau-personal-shared-memory"
+owner = "my-logical-owner"
+```
+
+workspace 取 runtime.cwd；共享根须在工作区/腕表数据根之外。配置检查只校验字段和路径元数据，不开记忆库。启用后应用通过线程打开服务，Agent Host 借用同一 MemoryRuntime；独立 SDK Host 可由 HostSettings.memory 提供 MemoryConfig，自行管理服务关闭。健康白名单增加 memory_save / memory_manage / memory_add_rule，仍无编码工具。
+
+原生 Extension 通过显式 MemoryBinding 装配，setup/命令保持同步、SQLite 全部异步 offload；不猜 owner、不读全局 env/凭证。不提供“直接 tau -e 后自动读取 ~/.tau/memory”的隐式启动行为；没有绑定会拒绝加载。原生 TUI 的独立启动/重载桥接尚未提供，SDK 需先验证目标 cwd，再在 memory_environment 下准备会话，并拥有 MemoryRuntime 生命周期。这不是已经发布的独立 TUI 插件包或 Web 服务。
+
+三个 AgentTool 的保存/更新/删除要求用户明确意图；这是工具描述指导，不是通用自然语言意图证明。更新/删事实必须带搜索返回的 version。规则采用更强的候选确认：memory_add_rule 只建 p 编号候选，模型没有确认工具；owner 核对后亲自用本地命令确认。后台蒸馏没有写规则入口。代码/受信扩展仍拥有宿主权限，不能把该流程当 OS 沙箱。
+
+Telegram 和原生 /memory 支持：
+
+```text
+/memory list
+/memory search 关键词
+/memory stats
+/memory save 主题 | 正文
+/memory delete f12 v2
+/memory delete e3
+/memory rule 单行规则
+/memory rules
+/memory confirm p1
+/memory cancel p1
+/memory consolidate
+```
+
+consolidate 本阶段明确返回未配置，不调用模型/回扫历史；Telegram 不提供绝对路径命令，也不透传任意扩展 slash。Telegram 在已有独立本地队列授权/去重/投递，不打开 Host、不入原生对话，但结果仍留在 Telegram/outbox。Native 同步命令只返回“已排入本进程临时队列”，实际结果异步通知；最多 8 项，退出不恢复/重做，headless 无通知 UI 时请用工具/Telegram/服务 API 查询，不将受理当成功。
+
+规则候选/确认、幂等结果和统计新增项均在 WAL。schema 1 原子迁移到 2，保留 M1 数据/检查点。单条规则至多 2000 字符、待确认至多 128 条，确认规则含标题/换行总共不超过 8000 字符；规则正文只逻辑追加、不提供自动修改/删除。learned_rules.md 是 SQLite 已确认规则的可修复镜像，不自动导入手写旧规则；编辑镜像不是修改权威规则。达到上限需另行授权治理，不能靠后台自行清理。
+
+确认规则只在重新准备新/恢复会话时静态加载；不热改当前 System Prompt。写操作使用持久幂等键，重复旧调用只回历史回执，不复活已删记忆；新的调用编号不代表同一意图去重。平台 DB、记忆 DB、原生历史与远程效果不跨系统原子，不承诺工具 exactly-once。运行未知/取消后先查询，不自动重做。未来 Web 可直接使用 MemoryService/Mutation/MutationResult 等结构化接口，鉴权/幂等请求 ID/速率限制必须由其可信适配层提供。
 
 相同共享根 + owner + 规范化 workspace 路径定位同一 `<root>/<scope SHA256>/memory.db`。所有前端必须采用一致的共享根和 owner 映射；不同工作区/owner 分库，并验证库内绑定。owner 来自受信授权映射，不能直接信任 Web 请求体或自动取 Bot ID。此层不是身份认证或 OS 沙箱；移动 workspace 会形成新范围，不自动搬迁旧库。
 

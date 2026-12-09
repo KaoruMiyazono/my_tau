@@ -237,7 +237,12 @@ class ChannelStore(AlwaysOnStore):
                 self._delivery_statements(
                     f"{mid}:final",
                     (
-                        "重启恢复：本地查询/待办操作未运行或结果未确认；未自动重新读取或取消，未调用模型。"
+                        "重启恢复：本地记忆操作未运行或结果未确认；可能已写库，请先查询，未自动重做，未调用模型。"
+                        if kind == "memory"
+                        else (
+                            "重启恢复：本地查询/待办操作未运行或结果未确认；"
+                            "未自动重新读取或取消，未调用模型。"
+                        )
                         if kind in {"watch", "health", "waiting"}
                         else "重启恢复：请求未运行或执行结果未确认；未自动重新运行模型/工具。"
                     ),

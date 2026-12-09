@@ -106,3 +106,41 @@ class MemoryStats:
     revision: int
     exported_revision: int
     mirror_pending: bool
+    rules: int = 0
+    pending_rules: int = 0
+    mutations: int = 0
+
+
+@dataclass(frozen=True)
+class Mutation:
+    action: str
+    kind: str = "fact"
+    id: int = 0
+    version: int | None = None
+    subject: str = field(default="", repr=False)
+    content: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class MutationResult:
+    action: str
+    kind: str
+    id: int
+    version: int
+    changed: bool
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class Rule:
+    id: int
+    rule: str = field(repr=False)
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RuleProposal:
+    id: int
+    rule: str = field(repr=False)
+    status: str
+    rule_id: int | None

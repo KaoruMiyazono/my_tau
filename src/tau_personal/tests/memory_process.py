@@ -13,6 +13,7 @@ from tau_personal.memory import (
     MemoryFailure,
     MemoryScope,
     MemoryService,
+    Mutation,
 )
 
 
@@ -45,6 +46,14 @@ def main() -> None:
                 print("conflict", flush=True)
             else:
                 print("updated", flush=True)
+        elif mode in {"rule", "confirm"}:
+            request = (
+                Mutation("propose_rule", kind="rule", content="shared confirmed rule")
+                if mode == "rule"
+                else Mutation("confirm_rule", kind="rule", id=1)
+            )
+            result = service.mutate(request, key="crossprocess:" + mode)
+            print("replayed" if result.replayed else "committed", flush=True)
         elif mode == "crash":
             conn = sqlite3.connect(config.db_path, isolation_level=None)
             conn.execute("BEGIN IMMEDIATE")

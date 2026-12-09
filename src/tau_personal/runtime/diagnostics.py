@@ -9,6 +9,7 @@ from enum import StrEnum
 import httpx
 
 from tau_agent.messages import AssistantMessage
+from tau_personal.memory.models import MemoryFailure
 
 
 class Stage(StrEnum):
@@ -18,6 +19,7 @@ class Stage(StrEnum):
     IDENTITY = "Telegram 身份检查"
     WEBHOOK = "Telegram webhook 检查"
     STATE = "渠道状态库"
+    MEMORY = "本地记忆"
     POLLING = "Telegram 轮询"
     DELIVERY = "Telegram 发送"
     COLLECTION = "后台腕表采集"
@@ -78,6 +80,10 @@ CONFIG_FIELDS = frozenset(
         "runtime",
         "resources",
         "collector",
+        "memory",
+        "memory.enabled",
+        "memory.root",
+        "memory.owner",
         "collector.enabled",
         "collector.entrypoint",
         "collector.config_file",
@@ -178,6 +184,8 @@ def model_diagnostic(message: AssistantMessage) -> Diagnostic:
 
 
 def exception_diagnostic(error: BaseException, stage: Stage) -> Diagnostic:
+    if isinstance(error, MemoryFailure):
+        return Diagnostic(Stage.MEMORY, Reason.STORAGE)
     if isinstance(error, SafeFailure):
         return error.diagnostic
     if isinstance(error, httpx.HTTPStatusError):

@@ -1,0 +1,242 @@
+"""Native opt-in Extension. setup/command are synchronous, all SQLite is off-loop."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import asdict
+from uuid import uuid4
+
+from tau_agent.messages import TextContent
+from tau_agent.tools import (
+    AgentTool,
+    AgentToolResult,
+    ToolCancellationToken,
+    ToolExecutor,
+    ToolUpdateCallback,
+)
+from tau_agent.types import JSONValue
+from tau_coding.extensions import ExtensionAPI
+from tau_coding.extensions.api import (
+    ExtensionCommandContext,
+    ExtensionContext,
+    ToolResultHookEvent,
+    ToolResultHookResult,
+)
+from tau_personal.memory.models import MemoryCode, MemoryFailure, Mutation
+from tau_personal.runtime.memory_commands import (
+    USAGE,
+    cap_result,
+    execute_command,
+    failure_text,
+    parse_command,
+)
+from tau_personal.runtime.memory_runtime import current_binding
+
+TOOL_NAMES = frozenset({"memory_save", "memory_manage", "memory_add_rule"})
+SAVE_RULE = (
+    "仅在用户明确要求记住/更正/删除时修改记忆；先 search 获取 ID 和版本再修改。"
+    "规则工具只产生候选，必须由 owner 用 /memory confirm p编号 确认。"
+    "不得自动保存瞬时健康指标、UID 名单、凭证或工具原文；长期健康基线仅显式保存。"
+    "本地保存不等于保密：工具结果会进入当前模型与原生历史。规则不能覆盖安全要求。"
+)
+
+
+def setup(tau: ExtensionAPI) -> None:
+    binding = current_binding()
+    # Native setup precedes attaching session_view. The trusted prepare caller
+    # validates the workspace before loading; recheck public context on each call.
+    tau.add_prompt_section("Long-term Memory", SAVE_RULE + "\n\n" + binding.rules)
+    jobs: set[asyncio.Task[None]] = set()
+    active = True
+
+    def key(call_id: str) -> str:
+        # Public generation and session reads reject stale tool closures after reload.
+        if (
+            not active
+            or binding.runtime.closed
+            or not tau.context.session_id
+            or not call_id
+            or len(call_id) > 256
+        ):
+            raise MemoryFailure(MemoryCode.CLOSED)
+        if tau.context.cwd.resolve() != binding.runtime.config.scope.workspace:
+            raise MemoryFailure(MemoryCode.SCOPE_MISMATCH)
+        return (
+            "native:"
+            + hashlib.sha256((tau.context.session_id + ":" + call_id).encode()).hexdigest()
+        )
+
+    def executor(name: str) -> ToolExecutor:
+        async def run(
+            tool_call_id: str,
+            arguments: Mapping[str, JSONValue],
+            signal: ToolCancellationToken | None = None,
+            on_update: ToolUpdateCallback | None = None,
+        ) -> AgentToolResult:
+            del on_update
+            try:
+                operation_key = key(tool_call_id)
+                if signal is not None and signal.is_cancelled():
+                    raise MemoryFailure(MemoryCode.CLOSED)
+                if name == "memory_save":
+                    if set(arguments) != {"subject", "content"} or not all(
+                        isinstance(v, str) for v in arguments.values()
+                    ):
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    request = Mutation(
+                        "save", subject=str(arguments["subject"]), content=str(arguments["content"])
+                    )
+                elif name == "memory_add_rule":
+                    if set(arguments) != {"rule"} or not isinstance(arguments["rule"], str):
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    command = parse_command("rule " + arguments["rule"])
+                    value = await binding.runtime.call(
+                        lambda service: execute_command(service, command, key=operation_key)
+                    )
+                    return AgentToolResult(content=[TextContent(text=value)])
+                else:
+                    if set(arguments) - {
+                        "action",
+                        "kind",
+                        "id",
+                        "version",
+                        "query",
+                        "subject",
+                        "content",
+                    }:
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    action, kind = arguments.get("action"), arguments.get("kind", "fact")
+                    if action not in {"search", "update", "delete"} or kind not in {
+                        "fact",
+                        "episode",
+                    }:
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    if action == "search":
+                        query = arguments.get("query", "")
+                        if not isinstance(query, str) or not query.strip():
+                            raise MemoryFailure(MemoryCode.INVALID)
+                        value = await binding.runtime.call(
+                            lambda service: json.dumps(
+                                [
+                                    asdict(item)
+                                    for item in (
+                                        service.facts.search_with_ids(query)
+                                        if kind == "fact"
+                                        else service.episodes.search_with_ids(query)
+                                    )
+                                ],
+                                ensure_ascii=False,
+                            )
+                        )
+                        return AgentToolResult(content=[TextContent(text=cap_result(value))])
+                    id, version = arguments.get("id"), arguments.get("version")
+                    if type(id) is not int or kind == "fact" and type(version) is not int:
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    subject, content = arguments.get("subject", ""), arguments.get("content", "")
+                    if (
+                        not isinstance(subject, str)
+                        or not isinstance(content, str)
+                        or action == "update"
+                        and kind != "fact"
+                    ):
+                        raise MemoryFailure(MemoryCode.INVALID)
+                    request = Mutation(
+                        str(action),
+                        kind=str(kind),
+                        id=id,
+                        version=version if type(version) is int else None,
+                        subject=subject,
+                        content=content,
+                    )
+                result = await binding.runtime.call(
+                    lambda service: service.mutate(request, key=operation_key)
+                )
+                return AgentToolResult(
+                    content=[TextContent(text=json.dumps(asdict(result), ensure_ascii=False))]
+                )
+            except Exception as error:
+                return AgentToolResult(content=[TextContent(text=failure_text(error))])
+
+        return run
+
+    schemas: dict[str, dict[str, JSONValue]] = {
+        "memory_save": {"subject": {"type": "string"}, "content": {"type": "string"}},
+        "memory_add_rule": {"rule": {"type": "string"}},
+        "memory_manage": {
+            "action": {"type": "string", "enum": ["search", "update", "delete"]},
+            "kind": {"type": "string", "enum": ["fact", "episode"]},
+            "id": {"type": "integer", "minimum": 1},
+            "version": {"type": "integer", "minimum": 1},
+            "query": {"type": "string"},
+            "subject": {"type": "string"},
+            "content": {"type": "string"},
+        },
+    }
+    for name, properties in schemas.items():
+        tau.register_tool(
+            AgentTool(
+                name=name,
+                label=name,
+                description=SAVE_RULE,
+                parameters={
+                    "type": "object",
+                    "properties": properties,
+                    "required": list(properties) if name != "memory_manage" else ["action"],
+                    "additionalProperties": False,
+                },
+                execute_fn=executor(name),
+                execution_mode="sequential",
+                prompt_snippet="显式本地记忆操作；规则仅候选，不自动确认",
+            )
+        )
+
+    def command(args: str, ctx: ExtensionCommandContext) -> str:
+        del ctx
+        try:
+            operation = parse_command(args)
+            operation_key = key("command:" + uuid4().hex)
+            if len(jobs) >= 8:
+                return "本地记忆命令忙，请稍后重试；本条未执行。"
+
+            async def execute() -> None:
+                try:
+                    value = await binding.runtime.call(
+                        lambda service: execute_command(service, operation, key=operation_key)
+                    )
+                except Exception as error:
+                    value = failure_text(error)
+                if active:
+                    with suppress(Exception):
+                        tau.notify(value)
+
+            task = asyncio.create_task(execute(), name="native-memory-command")
+            jobs.add(task)
+            task.add_done_callback(jobs.discard)
+            return "已排入本进程本地队列，尚未确认完成；结果见通知。退出不恢复队列，不调用模型。"
+        except Exception:
+            return USAGE
+
+    async def shutdown(event: object, context: ExtensionContext) -> None:
+        nonlocal active
+        del event, context
+        active = False
+        pending = tuple(jobs)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    async def tool_result(event: object, context: ExtensionContext) -> ToolResultHookResult | None:
+        del context
+        if isinstance(event, ToolResultHookEvent) and event.tool_name in TOOL_NAMES:
+            return ToolResultHookResult(content=cap_result(event.result.text))
+        return None
+
+    tau.register_command(
+        "memory", command, description="显式本地记忆操作；异步完成通知", usage=USAGE
+    )
+    tau.on("session_shutdown", shutdown)
+    tau.on("tool_result", tool_result)

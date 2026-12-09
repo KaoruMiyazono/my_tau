@@ -54,6 +54,17 @@ _SCHEMA = (
 )
 
 
+_M2_SCHEMA = (
+    "CREATE TABLE rules(id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL UNIQUE, "
+    "created_at TEXT NOT NULL)",
+    "CREATE TABLE rule_proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL, "
+    "status TEXT NOT NULL CHECK(status IN ('pending','confirmed','cancelled')), "
+    "rule_id INTEGER REFERENCES rules(id), created_at TEXT NOT NULL)",
+    "CREATE TABLE mutations(key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, "
+    "result TEXT NOT NULL)",
+)
+
+
 def storage_failure(error: sqlite3.Error) -> MemoryFailure:
     code = getattr(error, "sqlite_errorcode", 0) or 0
     return MemoryFailure(
@@ -92,7 +103,13 @@ class MemoryDatabase:
             if config.directory.is_symlink():
                 raise MemoryFailure(MemoryCode.UNSAFE_PATH)
             config.directory.mkdir(mode=0o700, exist_ok=True)
-            for name in ("memory.db", "memory.db-wal", "memory.db-shm", "MEMORY.md"):
+            for name in (
+                "memory.db",
+                "memory.db-wal",
+                "memory.db-shm",
+                "MEMORY.md",
+                "learned_rules.md",
+            ):
                 path = config.directory / name
                 if path.is_symlink() or path.exists() and not path.is_file():
                     raise MemoryFailure(MemoryCode.UNSAFE_PATH)
@@ -132,10 +149,15 @@ class MemoryDatabase:
                         [("schema", "1"), ("scope", config.scope.binding)],
                     )
                 meta = dict(connection.execute("SELECT key,value FROM meta"))
-                if meta.get("schema") != "1":
+                if meta.get("schema") not in {"1", "2"}:
                     raise MemoryFailure(MemoryCode.SCHEMA)
                 if meta.get("scope") != config.scope.binding:
                     raise MemoryFailure(MemoryCode.SCOPE_MISMATCH)
+                if meta["schema"] == "1":
+                    for statement in _M2_SCHEMA:
+                        connection.execute(statement)
+                    connection.execute("UPDATE meta SET value='2' WHERE key='schema'")
+                    connection.execute("UPDATE state SET exported_revision=-1 WHERE id=1")
         except (sqlite3.Error, OSError) as error:
             self.close()
             if isinstance(error, sqlite3.Error):

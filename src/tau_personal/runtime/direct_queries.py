@@ -14,7 +14,7 @@ from tau_personal.extensions.watch_data import NO_ROOT, READ_ERROR, UID, watch_s
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, Stage
 from tau_personal.runtime.host import RunResult
 
-QueryOperation = Literal["watch", "health", "waiting"]
+QueryOperation = Literal["watch", "health", "waiting", "memory"]
 WATCH_USAGE = "用法：/watch（无参数）；直接查看采集状态，不调用模型。"
 WAITING_USAGE = "用法：/waiting 或 /waiting cancel t3（或 m12）；本地操作，不调用模型。"
 HEALTH_USAGE = "用法：/health YYYY-MM-DD [用户编号]；多用户时需指定编号，不调用模型。"

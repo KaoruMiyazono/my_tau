@@ -14,6 +14,7 @@ from dataclasses import asdict
 from datetime import UTC, date, datetime
 from typing import Literal, Protocol, runtime_checkable
 
+from . import governance
 from .config import MemoryConfig
 from .db import MemoryDatabase
 from .models import (
@@ -26,6 +27,10 @@ from .models import (
     MemoryCode,
     MemoryFailure,
     MemoryStats,
+    Mutation,
+    MutationResult,
+    Rule,
+    RuleProposal,
     nonnegative,
     positive,
     text,
@@ -214,61 +219,19 @@ class SqliteFactStore:
         *,
         expected_version: int | None = None,
     ) -> bool:
-        positive(id)
-        content = text(content)
-        if subject is not None:
-            subject = _subject(subject)
-        if expected_version is not None:
-            positive(expected_version)
-        with self._service._db.transaction() as conn:
-            row = conn.execute("SELECT * FROM facts WHERE id=?", (id,)).fetchone()
-            if row is None:
-                return False
-            if expected_version is not None and row["version"] != expected_version:
-                raise MemoryFailure(MemoryCode.CONFLICT)
-            new_subject = row["subject"] if subject is None else subject
-            if (new_subject, content) == (row["subject"], row["content"]):
-                return True
-            if conn.execute(
-                "SELECT 1 FROM facts WHERE subject=? AND content_key=? AND id<>?",
-                (new_subject, _hash(content.lower()), id),
-            ).fetchone():
-                raise MemoryFailure(MemoryCode.CONFLICT)
-            conn.execute(
-                "INSERT OR IGNORE INTO suppressions VALUES('fact',?)",
-                (_hash([row["subject"], row["content"].lower().strip()]),),
+        result = self._service.mutate(
+            Mutation(
+                "update",
+                id=id,
+                version=expected_version,
+                subject=text(subject, 256) if subject is not None else "",
+                content=content,
             )
-            conn.execute(
-                "DELETE FROM suppressions WHERE kind='fact' AND fingerprint=?",
-                (_hash([new_subject, content.lower()]),),
-            )
-            conn.execute(
-                "UPDATE facts SET subject=?,content=?,content_key=?,source='user',"
-                "version=version+1,updated_at=? WHERE id=?",
-                (new_subject, content, _hash(content.lower()), _now(), id),
-            )
-            _bump(conn)
-        self._service._refresh_best_effort()
-        return True
+        )
+        return result.version > 0
 
     def delete(self, id: int, *, expected_version: int | None = None) -> bool:
-        positive(id)
-        if expected_version is not None:
-            positive(expected_version)
-        with self._service._db.transaction() as conn:
-            row = conn.execute("SELECT * FROM facts WHERE id=?", (id,)).fetchone()
-            if row is None:
-                return False
-            if expected_version is not None and row["version"] != expected_version:
-                raise MemoryFailure(MemoryCode.CONFLICT)
-            conn.execute(
-                "INSERT OR IGNORE INTO suppressions VALUES('fact',?)",
-                (_hash([row["subject"], row["content"].lower().strip()]),),
-            )
-            conn.execute("DELETE FROM facts WHERE id=?", (id,))
-            _bump(conn)
-        self._service._refresh_best_effort()
-        return True
+        return self._service.mutate(Mutation("delete", id=id, version=expected_version)).changed
 
 
 class SqliteEpisodeStore:
@@ -311,19 +274,7 @@ class SqliteEpisodeStore:
             return tuple(_episode(row) for row in conn.execute(sql, params))
 
     def delete(self, id: int) -> bool:
-        positive(id)
-        with self._service._db.transaction() as conn:
-            row = conn.execute("SELECT * FROM episodes WHERE id=?", (id,)).fetchone()
-            if row is None:
-                return False
-            conn.execute(
-                "INSERT OR IGNORE INTO suppressions VALUES('episode',?)",
-                (_hash([row["happened_at"], row["summary"].lower().strip()]),),
-            )
-            conn.execute("DELETE FROM episodes WHERE id=?", (id,))
-            _bump(conn)
-        self._service._refresh_best_effort()
-        return True
+        return self._service.mutate(Mutation("delete", kind="episode", id=id)).changed
 
 
 class MemoryService:
@@ -368,7 +319,59 @@ class MemoryService:
                 revision=row["revision"],
                 exported_revision=row["exported_revision"],
                 mirror_pending=row["revision"] != row["exported_revision"],
+                rules=conn.execute("SELECT count(*) FROM rules").fetchone()[0],
+                pending_rules=conn.execute(
+                    "SELECT count(*) FROM rule_proposals WHERE status='pending'"
+                ).fetchone()[0],
+                mutations=conn.execute("SELECT count(*) FROM mutations").fetchone()[0],
             )
+
+    def rules(self) -> tuple[Rule, ...]:
+        with self._db.transaction(write=False) as conn:
+            return tuple(
+                Rule(row["id"], row["rule"], row["created_at"])
+                for row in conn.execute("SELECT * FROM rules ORDER BY id")
+            )
+
+    def rules_text(self) -> str:
+        with self._db.transaction(write=False) as conn:
+            return governance.rules_text(conn)
+
+    def proposals(self) -> tuple[RuleProposal, ...]:
+        with self._db.transaction(write=False) as conn:
+            return tuple(
+                RuleProposal(row["id"], row["rule"], row["status"], row["rule_id"])
+                for row in conn.execute(
+                    "SELECT * FROM rule_proposals WHERE status='pending' ORDER BY id LIMIT 128"
+                )
+            )
+
+    def mutate(self, request: Mutation, *, key: str | None = None) -> MutationResult:
+        request = governance.normalize(request)
+        if key is not None:
+            key = text(key, 256)
+        payload_hash = _hash(asdict(request))
+        with self._db.transaction() as conn:
+            prior = (
+                conn.execute("SELECT * FROM mutations WHERE key=?", (key,)).fetchone()
+                if key
+                else None
+            )
+            if prior:
+                if prior["payload_hash"] != payload_hash:
+                    raise MemoryFailure(MemoryCode.CONFLICT)
+                result = governance.receipt(prior["result"], replayed=True)
+            else:
+                result = governance.apply(conn, request)
+                if result.changed:
+                    _bump(conn)
+                if key:
+                    conn.execute(
+                        "INSERT INTO mutations VALUES(?,?,?)",
+                        (key, payload_hash, governance.serialize(result)),
+                    )
+        self._refresh_best_effort()
+        return result
 
     def initialize_session(self, session_id: str, boundary_entry_id: str | None) -> Checkpoint:
         """Persist the first opt-in boundary; reopening never moves it forward/back."""
@@ -560,9 +563,37 @@ class MemoryService:
                         os.fsync(directory_fd)
                     finally:
                         os.close(directory_fd)
+                rules_path = self.config.directory / "learned_rules.md"
+                if rules_path.is_symlink() or rules_path.exists() and not rules_path.is_file():
+                    raise MemoryFailure(MemoryCode.UNSAFE_PATH)
+                rules_data = governance.rules_text(conn).encode("utf-8")
+                if (
+                    not rules_path.exists()
+                    or rules_path.stat().st_size != len(rules_data)
+                    or rules_path.read_bytes() != rules_data
+                ):
+                    fd, temp_path = tempfile.mkstemp(prefix=".memory-", dir=self.config.directory)
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(rules_data)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(temp_path, rules_path)
+                    temp_path = None
+                    changed = True
+                    directory_fd = os.open(self.config.directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
                 conn.execute("UPDATE state SET exported_revision=revision WHERE id=1")
                 return changed
-        except OSError:
+        except (OSError, MemoryFailure) as error:
+            # Mark externally damaged mirrors dirty even without a data change.
+            # If storage is unavailable the marker itself cannot be guaranteed.
+            with suppress(MemoryFailure), self._db.transaction() as conn:
+                conn.execute("UPDATE state SET exported_revision=-1 WHERE id=1")
+            if isinstance(error, MemoryFailure):
+                raise
             raise MemoryFailure(MemoryCode.STORAGE) from None
         finally:
             if temp_path is not None:

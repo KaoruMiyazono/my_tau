@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tau_personal.memory import MemoryConfig, MemoryScope
+from tau_personal.memory.models import MemoryFailure
 from tau_personal.runtime.collector_settings import CollectorSettings
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 from tau_personal.runtime.health_prompt import load_health_prompt
@@ -55,6 +57,7 @@ def load_config(path: Path) -> Config:
             "alwayson_timezone",
         },
         "collector": {"enabled", "entrypoint", "config_file"},
+        "memory": {"enabled", "root", "owner"},
         "resources": {
             "trust_project",
             "skills_enabled",
@@ -174,6 +177,29 @@ def load_config(path: Path) -> Config:
         raise ConfigError("resources.extension_paths", Reason.RESOURCE)
     if project and not (extensions and trust):
         raise ConfigError("resources.project_extensions_enabled", Reason.RESOURCE)
+    memory_table = data.get("memory", {})
+    memory_enabled = memory_table.get("enabled", False)
+    if type(memory_enabled) is not bool:
+        raise ConfigError("memory.enabled", Reason.INVALID)
+    memory_root = (
+        location(text("memory", "root"), "memory.root") if "root" in memory_table else None
+    )
+    memory_owner = text("memory", "owner") if "owner" in memory_table else None
+    memory = None
+    if memory_enabled:
+        if memory_root is None or memory_owner is None:
+            raise ConfigError("memory", Reason.EMPTY)
+        if (
+            memory_root.is_relative_to(cwd)
+            or cwd.is_relative_to(memory_root)
+            or watch is not None
+            and (memory_root.is_relative_to(watch) or watch.is_relative_to(memory_root))
+        ):
+            raise ConfigError("memory.root", Reason.INVALID)
+        try:
+            memory = MemoryConfig(memory_root, MemoryScope(memory_owner, cwd), enabled=True)
+        except MemoryFailure:
+            raise ConfigError("memory", Reason.INVALID) from None
     settings = HostSettings(
         cwd=cwd,
         data_dir=home,
@@ -190,6 +216,7 @@ def load_config(path: Path) -> Config:
         system_prompt_file=prompt,
         alwayson_enabled=alwayson,
         alwayson_timezone=timezone,
+        memory=memory,
     )
     collection = data.get("collector", {})
     enabled = collection.get("enabled", False)

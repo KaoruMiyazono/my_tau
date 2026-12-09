@@ -21,6 +21,7 @@ from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager, validate_session_id
 from tau_coding.session_preparation import PreparedCodingSession, prepare_coding_session
+from tau_personal.memory import MemoryConfig
 from tau_personal.runtime.alwayson_environment import AlwaysOnBinding, binding_environment
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -30,6 +31,7 @@ from tau_personal.runtime.diagnostics import (
     model_diagnostic,
 )
 from tau_personal.runtime.health_prompt import load_health_prompt
+from tau_personal.runtime.memory_runtime import MemoryBinding, MemoryRuntime, memory_environment
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
 from tau_personal.runtime.timezones import parse_zone
@@ -55,6 +57,7 @@ class HostSettings:
     system_prompt_file: Path | None = None
     alwayson_enabled: bool = False
     alwayson_timezone: str | None = None
+    memory: MemoryConfig | None = None
 
     @property
     def health_mode(self) -> bool:
@@ -81,6 +84,16 @@ class HostSettings:
             source, state = self.watch_data_root.resolve(), self.data_dir.resolve()
             if state.is_relative_to(source) or source.is_relative_to(state):
                 raise ValueError("Agent state and watch data must be disjoint")
+        if self.memory is not None:
+            if not self.memory.enabled or self.memory.scope.workspace != self.cwd.resolve():
+                raise ValueError("Invalid memory scope or switch")
+            root = self.memory.root
+            if root.is_relative_to(self.cwd.resolve()) or self.cwd.resolve().is_relative_to(root):
+                raise ValueError("Memory must be outside workspace")
+            if self.watch_data_root is not None:
+                watch = self.watch_data_root.resolve()
+                if root.is_relative_to(watch) or watch.is_relative_to(root):
+                    raise ValueError("Memory and watch data must be disjoint")
         if self.extension_paths and not self.extensions_enabled:
             raise ValueError("Explicit extensions require opt-in")
         if self.project_extensions_enabled and not (self.extensions_enabled and self.trust_project):
@@ -104,10 +117,15 @@ class CodingSessionHost:
         provider: ModelProvider,
         *,
         alwayson: AlwaysOnBinding | None = None,
+        memory: MemoryRuntime | None = None,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
         self.alwayson = alwayson if settings.alwayson_enabled else None
+        if memory is not None and memory.config != settings.memory:
+            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.BINDING))
+        self.memory = memory or (MemoryRuntime(settings.memory) if settings.memory else None)
+        self._owns_memory = memory is None and self.memory is not None
         self.settings = settings
         self.provider = provider
         self.paths = settings.tau_paths
@@ -126,12 +144,20 @@ class CodingSessionHost:
         session_id: str | None = None,
         fresh: bool = False,
         alwayson: AlwaysOnBinding | None = None,
+        memory: MemoryRuntime | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
-        host = cls(settings, provider, alwayson=alwayson)
-        host.session = await host._prepare(fresh=fresh, session_id=session_id)
-        return host
+        host = cls(settings, provider, alwayson=alwayson, memory=memory)
+        try:
+            if host.memory is not None:
+                await host.memory.start()
+            host.session = await host._prepare(fresh=fresh, session_id=session_id)
+            return host
+        except BaseException:
+            if host._owns_memory and host.memory is not None:
+                await host.memory.aclose()
+            raise
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
@@ -186,10 +212,14 @@ class CodingSessionHost:
         managed = [health_extension] if settings.health_mode else []
         if settings.alwayson_enabled:
             managed.append(Path(__file__).parents[1] / "extensions" / "alwayson_tools.py")
+        if settings.memory is not None:
+            managed.append(Path(__file__).parents[1] / "extensions" / "memory_tools.py")
         extra_paths = tuple(dict.fromkeys((*managed, *settings.extension_paths)))
         allowed = {"watch_status", "health_summary"}
         if settings.alwayson_enabled:
             allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
+        if settings.memory is not None:
+            allowed.update({"memory_save", "memory_manage", "memory_add_rule"})
         prepared = await self._prepare_native(
             CodingSessionConfig(
                 provider=self.provider,
@@ -235,6 +265,12 @@ class CodingSessionHost:
                 "cancel_waiting",
             } <= {tool.name for tool in session.tools}:
                 raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
+            if settings.memory is not None and not {
+                "memory_save",
+                "memory_manage",
+                "memory_add_rule",
+            } <= {tool.name for tool in session.tools}:
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
             if created:
                 self.manager.index_session(record)
             if archived and not self.manager.unarchive_session(record.id):
@@ -251,7 +287,12 @@ class CodingSessionHost:
         return session
 
     async def _prepare_native(self, config: CodingSessionConfig) -> PreparedCodingSession:
-        with binding_environment(self.alwayson):
+        memory_binding = (
+            MemoryBinding(self.memory, await self.memory.call(lambda service: service.rules_text()))
+            if self.memory is not None
+            else None
+        )
+        with binding_environment(self.alwayson), memory_environment(memory_binding):
             if self.settings.health_mode:
                 async with watch_environment(self.settings.watch_data_root):
                     return await prepare_coding_session(config)
@@ -374,4 +415,8 @@ class CodingSessionHost:
             raise RuntimeError("Drain the owner task before closing CodingSession")
         if not self._closed:
             self._closed = True
-            await self.session.aclose()
+            try:
+                await self.session.aclose()
+            finally:
+                if self._owns_memory and self.memory is not None:
+                    await self.memory.aclose()

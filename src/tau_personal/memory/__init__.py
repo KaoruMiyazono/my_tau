@@ -11,6 +11,10 @@ from .models import (
     MemoryCode,
     MemoryFailure,
     MemoryStats,
+    Mutation,
+    MutationResult,
+    Rule,
+    RuleProposal,
 )
 from .service import FactStore, MemoryService, SqliteEpisodeStore, SqliteFactStore
 
@@ -28,6 +32,10 @@ __all__ = [
     "MemoryScope",
     "MemoryService",
     "MemoryStats",
+    "Mutation",
+    "MutationResult",
+    "Rule",
+    "RuleProposal",
     "SqliteEpisodeStore",
     "SqliteFactStore",
 ]
