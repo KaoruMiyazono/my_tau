@@ -216,9 +216,16 @@ def setup(tau: ExtensionAPI) -> None:
 
             async def execute() -> None:
                 try:
-                    value = await binding.runtime.call(
-                        lambda service: execute_command(service, operation, key=operation_key)
-                    )
+                    if operation.action == "consolidate" and binding.consolidation is not None:
+                        value = (
+                            "巩固请求状态："
+                            + await binding.consolidation.request(force=True)
+                            + "；异步结果见 /memory stats。"
+                        )
+                    else:
+                        value = await binding.runtime.call(
+                            lambda service: execute_command(service, operation, key=operation_key)
+                        )
                 except Exception as error:
                     value = failure_text(error)
                 if active:
@@ -228,7 +235,11 @@ def setup(tau: ExtensionAPI) -> None:
             task = asyncio.create_task(execute(), name="native-memory-command")
             jobs.add(task)
             task.add_done_callback(jobs.discard)
-            return "已排入本进程本地队列，尚未确认完成；结果见通知。退出不恢复队列，不调用模型。"
+            return (
+                "已排入本进程队列，尚未确认完成；启用并授权的巩固可能异步调用辅助模型。"
+                if operation.action == "consolidate"
+                else "已排入本进程本地队列，尚未确认完成；结果见通知。退出不恢复队列，不调用模型。"
+            )
         except Exception:
             return USAGE
 
@@ -236,10 +247,24 @@ def setup(tau: ExtensionAPI) -> None:
         nonlocal active
         del event, context
         active = False
+        if binding.consolidation is not None:
+            binding.consolidation.accepting = False
         pending = tuple(jobs)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        if binding.consolidation is not None:
+            await binding.consolidation.aclose()
+
+    async def settled(event: object, context: ExtensionContext) -> None:
+        del event, context
+        if active and binding.consolidation is not None:
+            await binding.consolidation.request()
+
+    async def compacted(event: object, context: ExtensionContext) -> None:
+        del event, context
+        if active and binding.consolidation is not None:
+            await binding.consolidation.request(force=True)
 
     async def tool_result(event: object, context: ExtensionContext) -> ToolResultHookResult | None:
         del context
@@ -298,4 +323,6 @@ def setup(tau: ExtensionAPI) -> None:
         "memory", command, description="显式本地记忆操作；异步完成通知", usage=USAGE
     )
     tau.on("session_shutdown", shutdown)
+    tau.on("agent_settled", settled)
+    tau.on("compaction_end", compacted)
     tau.on("tool_result", tool_result)

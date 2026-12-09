@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from tau_personal.runtime.memory_consolidation import ConsolidationOwner
     from tau_personal.runtime.memory_gate import GateClient
 
 from tau_personal.memory import MemoryConfig, MemoryService
@@ -93,6 +94,7 @@ class MemoryBinding:
     runtime: MemoryRuntime
     rules: str = field(repr=False)
     gate: GateClient | None = field(default=None, repr=False)
+    consolidation: ConsolidationOwner | None = field(default=None, repr=False)
 
 
 _BINDING: ContextVar[MemoryBinding | None] = ContextVar("personal_memory", default=None)

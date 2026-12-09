@@ -78,6 +78,21 @@ _M3_SCHEMA = (
 )
 
 
+_M4_SCHEMA = (
+    "ALTER TABLE recall_contexts ADD COLUMN native_entry_id TEXT",
+    "CREATE TABLE consolidation_turns(seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "key TEXT NOT NULL UNIQUE, "
+    "session_id TEXT NOT NULL, prior_leaf TEXT, input_hash TEXT NOT NULL, status TEXT NOT NULL, "
+    "entry_ids TEXT NOT NULL DEFAULT '[]', digest TEXT, happened_at TEXT)",
+    "CREATE TABLE consolidation_jobs(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+    "entry_ids TEXT NOT NULL, turn_keys TEXT NOT NULL, revision INTEGER NOT NULL, "
+    "checkpoint_version INTEGER NOT NULL, status TEXT NOT NULL, input_tokens INTEGER, "
+    "output_tokens INTEGER, remote INTEGER NOT NULL)",
+    "CREATE TABLE consolidation_claims(session_id TEXT NOT NULL, entry_id TEXT NOT NULL, "
+    "job_key TEXT NOT NULL REFERENCES consolidation_jobs(key), PRIMARY KEY(session_id,entry_id))",
+)
+
+
 def storage_failure(error: sqlite3.Error) -> MemoryFailure:
     code = getattr(error, "sqlite_errorcode", 0) or 0
     return MemoryFailure(
@@ -162,7 +177,7 @@ class MemoryDatabase:
                         [("schema", "1"), ("scope", config.scope.binding)],
                     )
                 meta = dict(connection.execute("SELECT key,value FROM meta"))
-                if meta.get("schema") not in {"1", "2", "3"}:
+                if meta.get("schema") not in {"1", "2", "3", "4"}:
                     raise MemoryFailure(MemoryCode.SCHEMA)
                 if meta.get("scope") != config.scope.binding:
                     raise MemoryFailure(MemoryCode.SCOPE_MISMATCH)
@@ -175,6 +190,10 @@ class MemoryDatabase:
                     for statement in _M3_SCHEMA:
                         connection.execute(statement)
                     connection.execute("UPDATE meta SET value='3' WHERE key='schema'")
+                if meta["schema"] in {"1", "2", "3"}:
+                    for statement in _M4_SCHEMA:
+                        connection.execute(statement)
+                    connection.execute("UPDATE meta SET value='4' WHERE key='schema'")
         except (sqlite3.Error, OSError) as error:
             self.close()
             if isinstance(error, sqlite3.Error):

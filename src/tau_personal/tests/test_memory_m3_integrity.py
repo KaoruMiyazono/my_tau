@@ -27,7 +27,14 @@ def test_schema3_migration_is_atomic_and_preserves_schema2_data(tmp_path, monkey
     with MemoryService(cfg.memory) as service:
         service.facts.add("p", "old schema2 fact")
     with sqlite3.connect(cfg.memory.db_path) as conn:
-        for table in ("auto_policy", "gate_calls", "recall_contexts"):
+        for table in (
+            "consolidation_claims",
+            "consolidation_jobs",
+            "consolidation_turns",
+            "auto_policy",
+            "gate_calls",
+            "recall_contexts",
+        ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("UPDATE meta SET value='2' WHERE key='schema'")
     monkeypatch.setattr(db_module, "_M3_SCHEMA", (*db_module._M3_SCHEMA, "INVALID SQL"))

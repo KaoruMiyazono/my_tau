@@ -53,7 +53,11 @@ gate_enabled = true
 # 规则工具只提候选；owner 用 /memory confirm p编号 后生效。
 # 旧/新记忆均需 owner 本地按 ID/版本授权召回；敏感内容不自动放行。
 # 门控只发送当前用户消息（另有固定门控提示），不发送历史、记忆、工具/思考。
-# 尚无自动巩固；本地保存不等于模型/Telegram 不接收内容。
+# M4 默认关闭：另行确认批量新用户/助手文本外发范围和费用后，才可同时
+# 启用此项并传 --allow-memory-consolidation；本次离线开发不是运行授权。
+consolidation_enabled = false
+# 仅本地启发式筛选；助手可能转述工具内容，不保证完整脱敏。
+# 本地保存不等于模型/Telegram 不接收内容。
 
 [resources]
 # CodingSession 的资源/扩展机制，不是沙箱。受信扩展可以执行宿主代码。

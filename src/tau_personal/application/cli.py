@@ -26,6 +26,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
+from tau_personal.runtime.memory_consolidation import CONSOLIDATION_TOKENS, ConsolidationClient
 from tau_personal.runtime.memory_gate import GATE_TOKENS, GateClient
 
 
@@ -87,8 +88,36 @@ def create_gate_provider(config: Config) -> OpenAICompatibleProvider | None:
     )
 
 
-async def serve(config: Config, *, allow_collection: bool = False) -> None:
+def _consolidation_permission(config: Config, allowed: bool) -> None:
+    enabled = bool(config.host.memory and config.host.memory.consolidation_enabled)
+    if type(allowed) is not bool or enabled != allowed:
+        raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+
+
+def create_consolidation_provider(
+    config: Config, *, allowed: bool = False
+) -> OpenAICompatibleProvider | None:
+    _consolidation_permission(config, allowed)
+    if not allowed:
+        return None
+    return OpenAICompatibleProvider(
+        OpenAICompatibleConfig(
+            api_key=config.api_key,
+            base_url=config.base_url,
+            max_retries=0,
+            max_tokens=CONSOLIDATION_TOKENS,
+            timeout_seconds=30.0,
+            provider_name="personal-memory-consolidation",
+            supports_images=False,
+        )
+    )
+
+
+async def serve(
+    config: Config, *, allow_collection: bool = False, allow_consolidation: bool = False
+) -> None:
     _collection_permission(config, allow_collection)
+    _consolidation_permission(config, allow_consolidation)
     try:
         async with AsyncExitStack() as resources:
             peer = TelegramClient(config.token)
@@ -109,6 +138,13 @@ async def serve(config: Config, *, allow_collection: bool = False) -> None:
             if gate_provider is not None:
                 resources.push_async_callback(_close_resource, gate_provider.aclose)
                 gate = GateClient(gate_provider, config.host.model)
+            consolidation_provider = create_consolidation_provider(
+                config, allowed=allow_consolidation
+            )
+            consolidator = None
+            if consolidation_provider is not None:
+                resources.push_async_callback(_close_resource, consolidation_provider.aclose)
+                consolidator = ConsolidationClient(consolidation_provider, config.host.model)
             app = Application(
                 config.host,
                 provider,
@@ -116,6 +152,8 @@ async def serve(config: Config, *, allow_collection: bool = False) -> None:
                 user_id=config.user_id,
                 chat_id=config.chat_id,
                 gate=gate,
+                consolidator=consolidator,
+                allow_consolidation=allow_consolidation,
             )
             if config.collector is None:
                 await app.run()
@@ -127,9 +165,10 @@ async def serve(config: Config, *, allow_collection: bool = False) -> None:
         raise SafeFailure(exception_diagnostic(error, Stage.INITIALIZE)) from None
 
 
-async def _serve_cli(config: Config, allowed: bool) -> None:
+async def _serve_cli(config: Config, allowed: bool, allow_consolidation: bool = False) -> None:
+    consolidation_args = {"allow_consolidation": True} if allow_consolidation else {}
     if config.collector is None:
-        await serve(config)
+        await serve(config, **consolidation_args)
         return
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -141,7 +180,7 @@ async def _serve_cli(config: Config, allowed: bool) -> None:
             loop.add_signal_handler(sig, task.cancel)
             installed.append(sig)
         with suppress(asyncio.CancelledError):
-            await serve(config, allow_collection=allowed)
+            await serve(config, allow_collection=allowed, **consolidation_args)
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)
@@ -168,6 +207,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow trusted collector subprocess to read its accounts and collect health data",
     )
+    parser.add_argument(
+        "--allow-memory-consolidation",
+        action="store_true",
+        help=(
+            "Authorize possibly paid same-model requests sending screened new "
+            "user/assistant text, without thinking or raw tool messages/arguments"
+        ),
+    )
     args = parser.parse_args(argv)
     phase = Stage.CONFIG
     try:
@@ -181,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             print("启用 resources.skills_enabled=true 后重启；未连接模型或 Telegram。")
             return 0
         _collection_permission(config, args.allow_collection)
+        _consolidation_permission(config, args.allow_memory_consolidation)
         if not args.allow_host_tools:
             print("未启动：需显式 --allow-host-tools；cwd/trust 不是 OS 沙箱。", file=sys.stderr)
             return 2
@@ -188,7 +236,9 @@ def main(argv: list[str] | None = None) -> int:
         old_umask = os.umask(0o077)
         try:
             with process_lock(config.host.data_dir):
-                asyncio.run(_serve_cli(config, args.allow_collection))
+                asyncio.run(
+                    _serve_cli(config, args.allow_collection, args.allow_memory_consolidation)
+                )
         finally:
             os.umask(old_umask)
         return 0

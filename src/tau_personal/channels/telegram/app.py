@@ -39,6 +39,7 @@ from tau_personal.runtime.memory_commands import (
     failure_text,
     parse_command,
 )
+from tau_personal.runtime.memory_consolidation import ConsolidationClient
 from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_runtime import MemoryRuntime
 from tau_personal.runtime.session_listing import list_sessions_text
@@ -77,6 +78,8 @@ class Application:
         wait_fn: WaitFn = wait_any,
         batch_wait: float = 3.0,
         gate: GateClient | None = None,
+        consolidator: ConsolidationClient | None = None,
+        allow_consolidation: bool = False,
     ) -> None:
         if any(type(v) is not int or v <= 0 for v in (user_id, chat_id)):
             raise ValueError("Explicit owner/private chat required")
@@ -91,6 +94,17 @@ class Application:
             and (gate is None or gate.model != settings.model)
         ):
             raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        if (
+            settings.memory
+            and settings.memory.consolidation_enabled
+            and (
+                allow_consolidation is not True
+                or consolidator is None
+                or consolidator.model != settings.model
+            )
+        ):
+            raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        self.consolidator, self.allow_consolidation = consolidator, allow_consolidation
         self.gate = gate
         self.settings, self.provider, self.peer = settings, provider, peer
         self.user_id, self.chat_id = user_id, chat_id
@@ -122,11 +136,19 @@ class Application:
             fresh=self.store.current_session is None and self.store.patrol_session is not None,
             memory=self.memory,
             gate=self.gate,
+            consolidator=self.consolidator,
+            allow_consolidation=self.allow_consolidation,
         )
 
     async def _resume_host(self, native_id: str) -> CodingSessionHost:
         return await CodingSessionHost.open(
-            self.settings, self.provider, session_id=native_id, memory=self.memory, gate=self.gate
+            self.settings,
+            self.provider,
+            session_id=native_id,
+            memory=self.memory,
+            gate=self.gate,
+            consolidator=self.consolidator,
+            allow_consolidation=self.allow_consolidation,
         )
 
     def _now(self) -> datetime:
@@ -142,6 +164,8 @@ class Application:
             alwayson=self.alwayson,
             memory=self.memory,
             gate=self.gate,
+            consolidator=self.consolidator,
+            allow_consolidation=self.allow_consolidation,
         )
 
     def _timer_capacity(self) -> bool:
@@ -216,6 +240,14 @@ class Application:
                 return RunResult(False, "记忆未启用；未调用模型，未创建记忆库。")
             try:
                 command = parse_command(text)
+                if command.action == "consolidate":
+                    host = self.worker.host if self.worker is not None else None
+                    reply = (
+                        await host.request_consolidation()
+                        if host is not None
+                        else "尚无当前原生会话；未打开历史、未调用蒸馏模型。"
+                    )
+                    return RunResult(True, reply + "\n此命令不进入原生对话；结果保留在 Telegram。")
                 operation_key = "local-command:" + uuid4().hex
                 reply = await self.memory.call(
                     lambda service: execute_command(service, command, key=operation_key)

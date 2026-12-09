@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -31,6 +31,7 @@ from tau_personal.runtime.diagnostics import (
     model_diagnostic,
 )
 from tau_personal.runtime.health_prompt import load_health_prompt
+from tau_personal.runtime.memory_consolidation import ConsolidationClient, ConsolidationOwner
 from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_recall import user_turn
 from tau_personal.runtime.memory_runtime import MemoryBinding, MemoryRuntime, memory_environment
@@ -121,6 +122,8 @@ class CodingSessionHost:
         alwayson: AlwaysOnBinding | None = None,
         memory: MemoryRuntime | None = None,
         gate: GateClient | None = None,
+        consolidator: ConsolidationClient | None = None,
+        allow_consolidation: bool = False,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
@@ -136,6 +139,18 @@ class CodingSessionHost:
             and (gate is None or gate.model != settings.model)
         ):
             raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        if (
+            settings.memory
+            and settings.memory.consolidation_enabled
+            and (
+                allow_consolidation is not True
+                or consolidator is None
+                or consolidator.model != settings.model
+            )
+        ):
+            raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
+        self.consolidator = consolidator
+        self.consolidations: dict[str, ConsolidationOwner] = {}
         self.gate = gate
         self.settings = settings
         self.provider = provider
@@ -157,10 +172,20 @@ class CodingSessionHost:
         alwayson: AlwaysOnBinding | None = None,
         memory: MemoryRuntime | None = None,
         gate: GateClient | None = None,
+        consolidator: ConsolidationClient | None = None,
+        allow_consolidation: bool = False,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
-        host = cls(settings, provider, alwayson=alwayson, memory=memory, gate=gate)
+        host = cls(
+            settings,
+            provider,
+            alwayson=alwayson,
+            memory=memory,
+            gate=gate,
+            consolidator=consolidator,
+            allow_consolidation=allow_consolidation,
+        )
         try:
             if host.memory is not None:
                 await host.memory.start()
@@ -232,38 +257,48 @@ class CodingSessionHost:
             allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
         if settings.memory is not None:
             allowed.update({"memory_save", "memory_manage", "memory_add_rule"})
-        prepared = await self._prepare_native(
-            CodingSessionConfig(
-                provider=self.provider,
-                model=settings.model,
-                storage=JsonlSessionStorage(record.path),
+        owner = (
+            ConsolidationOwner(self.memory, self.consolidator)
+            if self.memory is not None
+            and settings.memory is not None
+            and settings.memory.consolidation_enabled
+            and self.consolidator is not None
+            and not settings.alwayson_enabled
+            else None
+        )
+        config = CodingSessionConfig(
+            provider=self.provider,
+            model=settings.model,
+            storage=JsonlSessionStorage(record.path),
+            cwd=settings.cwd,
+            custom_system_prompt=custom_prompt,
+            session_id=record.id,
+            session_manager=self.manager,
+            provider_name="personal",
+            requested_model=settings.model,
+            provider_settings=ProviderSettings(default_provider="personal", providers=(metadata,)),
+            # A static borrowed provider needs metadata, not native credential reload.
+            runtime_provider_config=None,
+            owns_initial_provider=False,
+            resource_paths=TauResourcePaths(
+                root=self.paths.home,
                 cwd=settings.cwd,
-                custom_system_prompt=custom_prompt,
-                session_id=record.id,
-                session_manager=self.manager,
-                provider_name="personal",
-                requested_model=settings.model,
-                provider_settings=ProviderSettings(
-                    default_provider="personal", providers=(metadata,)
-                ),
-                # A static borrowed provider needs metadata, not native credential reload.
-                runtime_provider_config=None,
-                owns_initial_provider=False,
-                resource_paths=TauResourcePaths(
-                    root=self.paths.home,
-                    cwd=settings.cwd,
-                    agents_root=self.paths.agents_home,
-                    paths=self.paths,
-                ),
-                trust_override="approve" if settings.trust_project else "decline",
-                trust_interactive=False,
-                skills_enabled=settings.skills_enabled,
-                extensions_enabled=settings.extensions_enabled,
-                extension_paths=extra_paths,
-                allowed_tool_names=frozenset(allowed) if settings.health_mode else None,
-                project_extensions_enabled=settings.project_extensions_enabled,
-                auto_compact_enabled=settings.auto_compact_enabled,
-            )
+                agents_root=self.paths.agents_home,
+                paths=self.paths,
+            ),
+            trust_override="approve" if settings.trust_project else "decline",
+            trust_interactive=False,
+            skills_enabled=settings.skills_enabled,
+            extensions_enabled=settings.extensions_enabled,
+            extension_paths=extra_paths,
+            allowed_tool_names=frozenset(allowed) if settings.health_mode else None,
+            project_extensions_enabled=settings.project_extensions_enabled,
+            auto_compact_enabled=settings.auto_compact_enabled,
+        )
+        prepared = (
+            await self._prepare_native(config, consolidation=owner)
+            if owner
+            else await self._prepare_native(config)
         )
         try:
             session = await prepared.adopt()
@@ -291,6 +326,9 @@ class CodingSessionHost:
             if not record.title:
                 await session.set_session_name("Telegram")
             session.extension_runtime.set_ui_bridge(NullUiBridge())
+            if owner is not None:
+                await owner.attach(session)
+                self.consolidations[record.id] = owner
             await session.emit_pending_session_start()
             await self._refresh_preview(session)
         except BaseException:
@@ -298,10 +336,15 @@ class CodingSessionHost:
             raise
         return session
 
-    async def _prepare_native(self, config: CodingSessionConfig) -> PreparedCodingSession:
+    async def _prepare_native(
+        self, config: CodingSessionConfig, *, consolidation: ConsolidationOwner | None = None
+    ) -> PreparedCodingSession:
         memory_binding = (
             MemoryBinding(
-                self.memory, await self.memory.call(lambda service: service.rules_text()), self.gate
+                self.memory,
+                await self.memory.call(lambda service: service.rules_text()),
+                self.gate,
+                consolidation,
             )
             if self.memory is not None
             else None
@@ -345,11 +388,13 @@ class CodingSessionHost:
                     raise
                 previous, self.session = self.session, candidate
                 await previous.aclose()
+                self.consolidations.pop(previous.session_id or "", None)
                 return RunResult(True, "已恢复所选原生会话；未重新运行历史模型/工具。")
             if operation == "new":
                 candidate = await self._prepare(fresh=True)
                 previous, self.session = self.session, candidate
                 await previous.aclose()
+                self.consolidations.pop(previous.session_id or "", None)
                 return RunResult(True, "已建立新会话；原生旧会话仍保留。")
             if operation == "compact":
                 try:
@@ -360,6 +405,7 @@ class CodingSessionHost:
                         "未压缩：原生压缩未满足条件；未转发错误正文。可能已有摘要用量。",
                         Diagnostic(Stage.COMPACTION, Reason.CONDITION),
                     )
+                await self.request_consolidation()
                 return RunResult(
                     True,
                     f"压缩完成：替换 {result.replaced_entry_count} 条上下文；"
@@ -381,20 +427,32 @@ class CodingSessionHost:
             events = cast(AsyncGenerator[CodingSessionEvent, None], self.session.prompt(text))
             # Active-mode input may be a platform template/merged event, not raw
             # human text. Until its ingress supplies provenance, skip auto recall.
-            with user_turn(
-                text if not self.settings.alwayson_enabled else None,
-                session_id=self.session.session_id,
-                scope_key=self.memory.config.scope.key if self.memory else None,
-            ):
-                async with aclosing(events) as stream:
-                    async for event in stream:
-                        progress = native_progress(event)
-                        if on_progress is not None and progress is not None:
-                            on_progress(progress)
-                        if isinstance(event, MessageEndEvent) and isinstance(
-                            event.message, AssistantMessage
-                        ):
-                            last = event.message
+            owner = self.consolidations.get(self.session.session_id or "")
+            admission = None
+            if owner is not None and not text.lstrip().startswith("/"):
+                with suppress(Exception):
+                    admission = await owner.admit_turn(text)
+            completed = False
+            try:
+                with user_turn(
+                    text if not self.settings.alwayson_enabled else None,
+                    session_id=self.session.session_id,
+                    scope_key=self.memory.config.scope.key if self.memory else None,
+                ):
+                    async with aclosing(events) as stream:
+                        async for event in stream:
+                            progress = native_progress(event)
+                            if on_progress is not None and progress is not None:
+                                on_progress(progress)
+                            if isinstance(event, MessageEndEvent) and isinstance(
+                                event.message, AssistantMessage
+                            ):
+                                last = event.message
+                completed = last is not None and last.stop_reason == "stop"
+            finally:
+                if owner is not None and admission is not None:
+                    with suppress(Exception):
+                        await owner.finish_turn(admission, ok=completed)
             await self._refresh_preview(self.session)
             if last is None:
                 return RunResult(
@@ -406,6 +464,13 @@ class CodingSessionHost:
             return RunResult(
                 True, last.text or "模型未返回可显示的文本。", empty_reply=not last.text
             )
+
+    async def request_consolidation(self) -> str:
+        owner = self.consolidations.get(self.session.session_id or "")
+        if owner is None:
+            return "自动巩固未启用或无可信用户来源；未调用蒸馏模型。"
+        status = await owner.request(force=True)
+        return "巩固请求状态：" + status + "。异步结果见 /memory stats；未知或失败批次不自动重跑。"
 
     def cancel(self) -> None:
         self.session.cancel()
@@ -439,5 +504,10 @@ class CodingSessionHost:
             try:
                 await self.session.aclose()
             finally:
-                if self._owns_memory and self.memory is not None:
-                    await self.memory.aclose()
+                try:
+                    for owner in tuple(self.consolidations.values()):
+                        await owner.aclose()
+                    self.consolidations.clear()
+                finally:
+                    if self._owns_memory and self.memory is not None:
+                        await self.memory.aclose()

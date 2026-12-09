@@ -57,7 +57,14 @@ def load_config(path: Path) -> Config:
             "alwayson_timezone",
         },
         "collector": {"enabled", "entrypoint", "config_file"},
-        "memory": {"enabled", "root", "owner", "auto_recall", "gate_enabled"},
+        "memory": {
+            "enabled",
+            "root",
+            "owner",
+            "auto_recall",
+            "gate_enabled",
+            "consolidation_enabled",
+        },
         "resources": {
             "trust_project",
             "skills_enabled",
@@ -191,6 +198,9 @@ def load_config(path: Path) -> Config:
         raise ConfigError("memory.auto_recall", Reason.INVALID)
     if type(gate_enabled) is not bool:
         raise ConfigError("memory.gate_enabled", Reason.INVALID)
+    consolidation_enabled = memory_table.get("consolidation_enabled", False)
+    if type(consolidation_enabled) is not bool or consolidation_enabled and not memory_enabled:
+        raise ConfigError("memory.consolidation_enabled", Reason.INVALID)
     memory = None
     if memory_enabled:
         if memory_root is None or memory_owner is None:
@@ -209,6 +219,7 @@ def load_config(path: Path) -> Config:
                 enabled=True,
                 auto_recall=auto_recall,
                 gate_enabled=gate_enabled,
+                consolidation_enabled=consolidation_enabled,
             )
         except MemoryFailure:
             raise ConfigError("memory", Reason.INVALID) from None

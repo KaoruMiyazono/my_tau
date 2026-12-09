@@ -115,6 +115,13 @@ class MemoryStats:
     gate_input_tokens: int = 0
     gate_output_tokens: int = 0
     recalls_prepared: int = 0
+    consolidation_turns_pending: int = 0
+    consolidation_jobs: int = 0
+    consolidation_unresolved: int = 0
+    consolidation_requests: int = 0
+    consolidation_with_usage: int = 0
+    consolidation_input_tokens: int = 0
+    consolidation_output_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -137,6 +144,28 @@ class MutationResult:
     version: int
     changed: bool
     replayed: bool = False
+
+
+@dataclass(frozen=True)
+class TurnRecord:
+    key: str
+    session_id: str = field(repr=False)
+    entry_ids: tuple[str, ...] = field(repr=False)
+    digest: str = field(repr=False)
+    happened_at: str
+
+
+@dataclass(frozen=True)
+class ConsolidationPlan:
+    session_id: str = field(repr=False)
+    turns: tuple[TurnRecord, ...] = field(repr=False)
+    revision: int
+    checkpoint_version: int
+    scope_key: str = field(repr=False)
+
+    @property
+    def entry_ids(self) -> tuple[str, ...]:
+        return tuple(entry for turn in self.turns for entry in turn.entry_ids)
 
 
 @dataclass(frozen=True)

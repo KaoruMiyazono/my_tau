@@ -186,7 +186,14 @@ def test_schema2_migration_keeps_legacy_mutation_receipt_and_old_memory_unreview
     with MemoryService(cfg.memory) as service:
         saved = service.mutate(request, key="old-key")
     with sqlite3.connect(cfg.memory.db_path) as conn:
-        for table in ("auto_policy", "gate_calls", "recall_contexts"):
+        for table in (
+            "consolidation_claims",
+            "consolidation_jobs",
+            "consolidation_turns",
+            "auto_policy",
+            "gate_calls",
+            "recall_contexts",
+        ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("UPDATE meta SET value='2' WHERE key='schema'")
     with MemoryService(cfg.memory) as service:

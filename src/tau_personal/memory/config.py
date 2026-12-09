@@ -48,12 +48,16 @@ class MemoryConfig:
     enabled: bool = False
     auto_recall: bool = False
     gate_enabled: bool = True
+    consolidation_enabled: bool = False
 
     def __post_init__(self) -> None:
         if (
             type(self.enabled) is not bool
             or type(self.auto_recall) is not bool
             or type(self.gate_enabled) is not bool
+            or type(self.consolidation_enabled) is not bool
+            or self.consolidation_enabled
+            and not self.enabled
             or self.auto_recall
             and not self.enabled
             or not isinstance(self.root, Path)

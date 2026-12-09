@@ -49,7 +49,7 @@ src/tau_personal/
 
 批准方案见 [033](dev-notes/033-memory-proposal-pending-review.md)，M1 记录见 [034](dev-notes/034-memory-storage-and-retrieval.md)。核心位于 `memory/`，不依赖 Telegram/TUI 业务、Provider 或模型调用，返回 `Fact` / `Episode` / `Checkpoint` / `BatchResult` / `MemoryStats` 等结构化数据，供原生 Extension、Telegram 和未来 Web 薄适配复用。
 
-M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。M3 门控/召回见 [036](dev-notes/036-memory-gate-and-authorized-recall.md)。**记忆与自动召回分别默认关闭，不回扫旧历史，不自动蒸馏**。按用户确认，门控暂用主模型同服务/同模型，额外独立请求可能收费。真实配置本轮未修改。
+M1 完成存储服务；M2 接入原生 Extension、三个工具与 Telegram 本地命令，记录见 [035](dev-notes/035-memory-explicit-tools-and-adapters.md)。M3 门控/召回见 [036](dev-notes/036-memory-gate-and-authorized-recall.md)，M4 批量巩固见 [037](dev-notes/037-memory-batch-consolidation.md)。**记忆、自动召回、自动巩固分别默认关闭，不回扫旧历史**。按用户确认，门控暂用主模型同服务/同模型，额外独立请求可能收费。真实配置本轮未修改。
 
 在私有配置中可由操作者显式设置（不是运行授权）：
 
@@ -82,7 +82,7 @@ Telegram 和原生 /memory 支持：
 /memory consolidate
 ```
 
-consolidate 本阶段明确返回尚未实现，不调用蒸馏模型/回扫历史；Telegram 不提供绝对路径命令，也不透传任意扩展 slash。Telegram 在已有独立本地队列授权/去重/投递，不打开 Host、不入原生对话，但结果仍留在 Telegram/outbox。Native 同步命令只返回“已排入本进程临时队列”，实际结果异步通知；最多 8 项，退出不恢复/重做，headless 无通知 UI 时请用工具/Telegram/服务 API 查询，不将受理当成功。
+consolidate 仅请求已有当前 Host 巩固已登记的新来源；须单独启用并授权，可能异步调用辅助模型，受理不等于成功。没有当前 Host 时不打开旧历史。其余命令在本地执行，不调用模型。Telegram 不提供绝对路径命令，也不透传任意扩展 slash；沿用独立本地队列授权/去重/投递，不入原生对话，但结果仍留在 Telegram/outbox。Native 同步命令只返回“已排入本进程临时队列”，实际结果异步通知；最多 8 项，退出不恢复/重做，headless 无通知 UI 时请用工具/Telegram/服务 API 查询，不将受理当成功。
 
 规则候选/确认、幂等结果和统计新增项均在 WAL。schema 1 原子迁移到 2，保留 M1 数据/检查点。单条规则至多 2000 字符、待确认至多 128 条，确认规则含标题/换行总共不超过 8000 字符；规则正文只逻辑追加、不提供自动修改/删除。learned_rules.md 是 SQLite 已确认规则的可修复镜像，不自动导入手写旧规则；编辑镜像不是修改权威规则。达到上限需另行授权治理，不能靠后台自行清理。
 
@@ -94,7 +94,7 @@ SQLite WAL / FULL / 3000ms busy timeout，单服务线程锁保护连接；跨�
 
 facts/episodes 使用 external-content FTS5 与 3/2 个触发器；中文子串与 FTS 合并排序，英文不泛用前缀；去重查询覆盖全表。正文列只存一份，索引键不额外保存完整规范化正文。治理支持事实版本 CAS、更正/删除指纹抑制、ID 不复用；自动巩固不能恢复被抑制的同 subject（事件为同日期）+ 规范化正文精确指纹，用户显式保存可重新建立。它不保证识别同义改写或阻止模型凭旧上下文复述。
 
-批次原语将 facts/episodes、FTS、来源条目幂等记录与检查点一次提交；初次启用边界持久保存，不用 transcript 下标归零。不记录另一份对话正文。原生分支选择、四轮触发和蒸馏任务尚未实现，不能将这个底座称为已经完成自动记忆。
+批次原语将 facts/episodes、FTS、来源条目幂等记录与检查点一次提交；初次启用边界持久保存，不用 transcript 下标归零。不记录另一份对话正文。M4 原生来源适配读取公开 state 中当前分支的原始条目，而非压缩投影；四个完成请求触发后台有界批次，详见下节。
 
 每次写入后尝试更新 MEMORY.md：临时 0600 文件、fsync、原子替换，内容相同不重写；跨进程导出使用同一数据库写事务串行化。镜像失败不重放已提交业务，SQLite 的 revision/exported_revision 保留待修复状态，重新打开或显式 refresh 可修复。导出会持写锁并遍历全库，语料很大时存在内存/锁等待成本，尚无总存储配额。
 
@@ -126,6 +126,26 @@ Host 只为串行普通用户 prompt 提供按 task/session/owner-workspace 绑�
 注入前再检查数据库 revision/记录/授权，竞争修改即放弃当轮，不重新调用 gate；但这不是和原生落盘/网络的跨系统原子提交，不能撤回已准备/已发出内容。WAL 只存会话/记录引用、输入与前缀 hash、nonce、固定 gate 状态和可观察 token 数，不存第二份对话/门控输出/thinking；prepared 数仅是准备过前缀，不证明已发送或投递。M4 才对齐原生稳定条目 ID 作蒸馏，不把召回材料当新用户事实。
 
 `/memory stats` 单列 gate_requests/gate_unfinished/gate_with_usage/gate_input_tokens/gate_output_tokens/recalls_prepared，不混入原生 CodingSession 统计。全零归一化 usage 按未知处理，零值/缺报仍可能不可分，不是完整账单；started 只能称运行中或未知，跨进程重开不一概判死、不重放。所有真实启用/付费探针/部署须另行授权；本片未操作真实服务。
+
+### M4 批量自动巩固（离线完成，真实外发尚未授权）
+
+M3 的当前消息门控授权不涵盖批量对话蒸馏。本片只开发、用临时数据/FakeProvider/MockTransport 验证，**未改真实配置、外发真实对话、付费探针、启动服务或推送**。真实启用前须另行确认允许发送的用户/助手文本范围及费用；不要直接复制开关视作已经获准。
+
+默认 `consolidation_enabled=false`。将来经过授权的 CLI 操作者必须同时配置 `memory.consolidation_enabled=true` 并显式传 `--allow-memory-consolidation`；缺一拒绝启动。SDK 同样需匹配主模型的 `ConsolidationClient` 和 `allow_consolidation=True`。CLI 另建同网关/凭证/model 的输出 4096 tokens、30 秒、0 重试、禁图片 Provider，不变更主 Provider；CLI 不提供独立目标配置；SDK 调用方须确保同服务、借用 Provider 的输出预算和关闭，Host 不窥探其私有网关配置，模型 ID 相同本身不证明网关相同。`--check-config` 仍只离线校验，不打开库或检查真实凭证。
+
+唯一对话 owner 仍是 CodingSession。Host 在原生 prompt 前登记输入 hash/父条目 ID，成功 settle 后对齐用户/助手/工具原始条目 ID，只有一条且与原输入（扣除已验证召回前缀后）一致的用户消息和正常最终回答才计数。工具迭代不算多次请求；slash/Skill、无登记的直接 SDK prompt、改写/来源不明输入、失败/不完整请求不自动提炼。当前 Always-On 的主/巡检模板输入全部跳过 M4，与 M3 的来源限制相同。
+
+首次启用边界、请求登记、来源 hash、批次 claim/状态/用量均在 schema 4 的 SQLite WAL，不再存一份聊天正文。只从已经登记的新来源构造短期批次输入，不回填启用前历史；重启只尝试对齐有登记且原生结果完整的来源，不重新执行原生请求/工具，也不在 prepare 时发辅助请求。恢复时含多条用户消息或无法确定完整性会保守排除。
+
+普通触发为四个完成请求；原生压缩结束、显式 compact 成功、owner `/memory consolidate` 和正常关闭可处理不足四个的已完成来源。无需“压缩前抢救”：原始条目仍由原生树持久保存，CompactionEntry/BranchSummary 等合成内容不是事实来源。批次最多四个请求/256 个消息 ID，序列化输入上限 24000 字符；按完整请求缩小批次，不推进未处理尾部。单请求仍超输入预算则阻塞，不截掉用户来源；原生单请求消息数超过 256 时保守排除该轮。助手单句超过 4000 字符直接省略，非事实证据不做无界上传。每个原生会话最多一个后台任务，重复唤醒合并；运行中强制请求仅合并为临时提示，崩溃不恢复提示，但已登记来源仍保留。不持 SQLite 锁等待模型，不保留 ExtensionContext，也不另建 Agent/会话。
+
+外发是固定提炼提示和经过本地筛选的新用户/助手纯文本 JSON，tools=[]、session_id=None。排除 thinking、工具调用参数和工具原始消息；已知敏感句先省略，已知“不要记住/仅本地”等拒绝句会跳过整轮。助手文本仍可能间接转述工具或历史内容，**筛选是启发式，不保证完整脱敏、排除所有派生敏感内容或满足隐私合规**。外发许可开关不是 DLP/OS 沙箱。只有 nonce、session、前缀/原输入 hash 全匹配的自身 recalled_memory 前缀能剥离，并绑定唯一原生用户条目；复制、篡改或自写同名标签不当作可信新事实。
+
+首版保守采用“抽取式”而非自由改写：候选事实须等于源用户完整原句并通过 preference/project/background 线索检查，助手/工具不能充当事实证据；事件也只能引用本批通过检查且实际新入库事实的用户原句，重复或被抑制事实不能转成事件复活；日期取源用户条目 UTC 日期（不是推断世界事件起始日/本地健康日期）。常识、含糊确认或隐含决定可能漏提，必要时显式 memory_save。仍不保证语义分类/真假/长期价值正确。运维状态、记忆库有无、带数字日期的旧召回复述和全表规范化精确重复分别由四层护栏过滤；并沿用更正/删除抑制。不会自动创建规则，新事实/事件也不自动获准模型召回。
+
+辅助调用前先持久 claim 来源；已开始但失败/取消/超时/解析无效/结果未知的批次不自动重跑。没有安全的到期接管；其来源及之后同分支批次会保守阻塞。当前不提供重试/清除 claim 命令，须先核对再单独设计授权处置，勿手改状态来猜测恢复。已知成功的空结果可推进检查点；网络/解析失败不能冒充空结果。写入前检查源分支/hash 与库 revision，竞争更正/删除即拒绝；facts/episodes、FTS、processed_entries、检查点与 job done 一次提交。Native JSONL/SQLite/网络不跨系统原子，检查不能撤回已经发出的内容，也不保证所有外部修改竞态或跨系统 exactly-once。
+
+关闭会停止新唤醒，等待当前辅助请求收尾，再最多补一个有界残余批次；重复取消也先 drain，再释放借用内存库和 Provider。残余来源元数据持久保留，不宣称全量 flush 或取消即无读取/无收费。`/memory stats` 新增 consolidation_turns_pending / consolidation_jobs / consolidation_unresolved / consolidation_requests / consolidation_with_usage / consolidation_input_tokens / consolidation_output_tokens，独立于门控和主会话统计。requests 是远程请求意图计数，started 可能正在运行或结果未知；归一化全零 usage 记未知，不是完整账单。
 
 ## Always-On V1 开发进度
 

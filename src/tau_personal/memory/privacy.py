@@ -8,7 +8,7 @@ _SENSITIVE = re.compile(
     r"uid|user_id|participant|roster|heart[ _-]?rate|pulse|oxygen|sleep|age|birthday|"
     r"password|passwd|secret|token|credential|api[ _-]?key|"
     r"mqtt|broker|mac|birth|address|phone|full[ _-]?name)\b|"
-    r"https?://|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:/Users/|/home/|[A-Z]:\\)|"
+    r"https?://|(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:/Users/|/home/|[A-Z]:\\)|"
     r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d{11,18}\b|\b[0-9a-f]{24,}\b|"
     r"\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|"
     r"(?:sk-|Bearer\s+)[A-Za-z0-9_-]{8,}",

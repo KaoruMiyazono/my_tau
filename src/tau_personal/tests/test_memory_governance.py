@@ -101,6 +101,9 @@ def test_v1_migration_preserves_data_checkpoint_and_ftss(config):
         service.initialize_session("s", "boundary")
     with sqlite3.connect(config.db_path) as conn:
         for table in (
+            "consolidation_claims",
+            "consolidation_jobs",
+            "consolidation_turns",
             "recall_contexts",
             "gate_calls",
             "auto_policy",
@@ -115,7 +118,7 @@ def test_v1_migration_preserves_data_checkpoint_and_ftss(config):
         assert service.checkpoint("s").last_entry_id == "boundary"
         assert service.stats().rules == 0
     with sqlite3.connect(config.db_path) as conn:
-        assert conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0] == "3"
+        assert conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()[0] == "4"
 
 
 def test_v1_migration_failure_rolls_back(config, monkeypatch):
@@ -123,6 +126,9 @@ def test_v1_migration_failure_rolls_back(config, monkeypatch):
         pass
     with sqlite3.connect(config.db_path) as conn:
         for table in (
+            "consolidation_claims",
+            "consolidation_jobs",
+            "consolidation_turns",
             "recall_contexts",
             "gate_calls",
             "auto_policy",

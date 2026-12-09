@@ -16,6 +16,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from . import governance
 from .config import MemoryConfig
+from .consolidation import ConsolidationStore, complete_job, validate_job
 from .db import MemoryDatabase
 from .models import (
     BatchResult,
@@ -285,6 +286,7 @@ class MemoryService:
         self.facts = SqliteFactStore(self)
         self.episodes = SqliteEpisodeStore(self)
         self.recall = RecallStore(self)
+        self.consolidation = ConsolidationStore(self)
         self._refresh_best_effort()
 
     def close(self) -> None:
@@ -340,6 +342,27 @@ class MemoryService:
                     "SELECT coalesce(sum(output_tokens),0) FROM gate_calls"
                 ).fetchone()[0],
                 recalls_prepared=conn.execute("SELECT count(*) FROM recall_contexts").fetchone()[0],
+                consolidation_turns_pending=conn.execute(
+                    "SELECT count(*) FROM consolidation_turns WHERE status='complete'"
+                ).fetchone()[0],
+                consolidation_requests=conn.execute(
+                    "SELECT count(*) FROM consolidation_jobs WHERE remote=1"
+                ).fetchone()[0],
+                consolidation_with_usage=conn.execute(
+                    "SELECT count(*) FROM consolidation_jobs WHERE input_tokens IS NOT NULL"
+                ).fetchone()[0],
+                consolidation_input_tokens=conn.execute(
+                    "SELECT coalesce(sum(input_tokens),0) FROM consolidation_jobs"
+                ).fetchone()[0],
+                consolidation_output_tokens=conn.execute(
+                    "SELECT coalesce(sum(output_tokens),0) FROM consolidation_jobs"
+                ).fetchone()[0],
+                consolidation_jobs=conn.execute(
+                    "SELECT count(*) FROM consolidation_jobs"
+                ).fetchone()[0],
+                consolidation_unresolved=conn.execute(
+                    "SELECT count(*) FROM consolidation_jobs WHERE status!='done'"
+                ).fetchone()[0],
             )
 
     def rules(self) -> tuple[Rule, ...]:
@@ -450,6 +473,8 @@ class MemoryService:
         episodes: tuple[EpisodeInput, ...] = (),
         expected_revision: int,
         expected_checkpoint_version: int,
+        job_key: str | None = None,
+        auxiliary_usage: tuple[int | None, int | None] = (None, None),
     ) -> BatchResult:
         """Atomic primitive only; does not invoke an LLM or collect native history.
 
@@ -459,6 +484,11 @@ class MemoryService:
         session_id, entry_ids = self._entries(session_id, entry_ids)
         nonnegative(expected_revision)
         nonnegative(expected_checkpoint_version)
+        if not isinstance(auxiliary_usage, tuple) or len(auxiliary_usage) != 2:
+            raise MemoryFailure(MemoryCode.INVALID)
+        for value in auxiliary_usage:
+            if value is not None:
+                nonnegative(value)
         if (
             not isinstance(facts, tuple)
             or not isinstance(episodes, tuple)
@@ -475,6 +505,15 @@ class MemoryService:
         batch_id = _hash([session_id, entry_ids])
         payload_hash = _hash([fact_values, episode_values])
         with self._db.transaction() as conn:
+            if job_key is not None:
+                validate_job(
+                    conn,
+                    job_key,
+                    session_id,
+                    entry_ids,
+                    expected_revision,
+                    expected_checkpoint_version,
+                )
             existing = conn.execute(
                 "SELECT * FROM batches WHERE batch_id=?", (batch_id,)
             ).fetchone()
@@ -507,13 +546,18 @@ class MemoryService:
                 ).fetchone()
                 if overlap:
                     raise MemoryFailure(MemoryCode.CONFLICT)
-                fact_count = sum(
-                    _insert_fact(conn, subject, content, "consolidation")[1]
+                novel_contents = {
+                    content
                     for subject, content in fact_values
-                )
+                    if _insert_fact(conn, subject, content, "consolidation")[1]
+                }
+                fact_count = len(novel_contents)
                 episode_count = sum(
                     _insert_episode(conn, day, summary, "consolidation")[1]
                     for day, summary in episode_values
+                    # Automatic extractive episodes must not resurrect a suppressed
+                    # fact under another class, or echo an existing fact as novelty.
+                    if job_key is None or summary in novel_contents
                 )
                 revision = _bump(conn) if fact_count or episode_count else _revision(conn)
                 version = expected_checkpoint_version + 1
@@ -538,6 +582,8 @@ class MemoryService:
                     [(session_id, entry, batch_id) for entry in entry_ids],
                 )
                 result = BatchResult(batch_id, fact_count, episode_count, version, revision)
+            if job_key is not None and not result.replayed:
+                complete_job(conn, job_key, auxiliary_usage)
         self._refresh_best_effort()
         return result
 

@@ -54,6 +54,21 @@ def main() -> None:
             )
             result = service.mutate(request, key="crossprocess:" + mode)
             print("replayed" if result.replayed else "committed", flush=True)
+        elif mode == "m4_claim":
+            try:
+                plan = service.consolidation.plan("m4-session", frozenset({"u", "a"}), force=True)
+                assert plan is not None
+                service.consolidation.admit_job(plan)
+            except MemoryFailure as error:
+                assert error.code == MemoryCode.CONFLICT
+                print("conflict", flush=True)
+            else:
+                print("admitted", flush=True)
+        elif mode == "m4_crash":
+            plan = service.consolidation.plan("m4-session", frozenset({"u", "a"}), force=True)
+            assert plan is not None
+            service.consolidation.admit_job(plan)
+            os._exit(0)  # Unknown send, even though this synthetic child never called a provider.
         elif mode == "crash":
             conn = sqlite3.connect(config.db_path, isolation_level=None)
             conn.execute("BEGIN IMMEDIATE")

@@ -14,7 +14,7 @@ USAGE = (
     "/memory rule 单行规则（仅候选）| confirm p编号 | cancel p编号\n"
     "/memory recall list | allow f编号 v版本 project（或 preference/background）"
     "| deny f编号 v版本\n"
-    "/memory consolidate：本阶段未实现自动巩固，不执行。"
+    "/memory consolidate：请求巩固当前会话的新登记条目；须单独启用并授权辅助模型外发。"
 )
 RESULT_CHARS = 24000
 
@@ -143,7 +143,7 @@ def execute_command(service: MemoryService, command: MemoryCommand, *, key: str)
         pending = "\n".join(f"p{item.id} 待确认：{item.rule}" for item in service.proposals())
         return cap_result(service.rules_text() + "\n" + pending)
     if command.action == "consolidate":
-        return "本阶段未实现自动巩固；没有蒸馏模型请求或历史回扫。"
+        return "当前无已授权的巩固适配器；未调用蒸馏模型，未回扫历史。"
     raise MemoryFailure(MemoryCode.INVALID)
 
 

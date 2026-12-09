@@ -132,7 +132,9 @@ class Worker:
             f"{mid}:ack",
             (
                 (
-                    "已接收，等待本地操作；本条不调用模型。"
+                    "已接收巩固请求；单独启用并授权时可能异步调用辅助模型。"
+                    if kind == "memory" and text.strip() == "consolidate"
+                    else "已接收，等待本地操作；本条不调用模型。"
                     if kind in {"waiting", "memory"}
                     else "已接收，等待本地只读查询；本条请求不调用模型。"
                 )
@@ -362,7 +364,7 @@ class Worker:
                 status, reply = (
                     "cancelled",
                     (
-                        "本地记忆操作已取消；不代表未写入，请先查询，未调用模型。"
+                        "记忆请求已取消；不代表未写入或辅助巩固未运行，请先查询，未自动重做。"
                         if job.kind == "memory"
                         else "本地查询已取消；已开始的只读读取可能已执行，未调用模型。"
                         if self.query is not None
