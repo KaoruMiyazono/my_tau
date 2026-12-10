@@ -57,7 +57,7 @@ def test_process_death_mid_upgrade_recovers_original_rows_and_can_upgrade_again(
         assert child.exitcode == 73
         assert dump(path) == before
         opened(path).aclose()
-        assert {str(row[0]): row[1] for row in dump(path)["meta"]}["platform_schema"] == "2"
+        assert {str(row[0]): row[1] for row in dump(path)["meta"]}["platform_schema"] == "3"
     finally:
         if child.is_alive():
             child.terminate()

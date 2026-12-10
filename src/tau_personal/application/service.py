@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
+from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import (
     AdapterFailure,
     IngressReceipt,
@@ -21,7 +22,13 @@ from tau_personal.alwayson.schema import DEFAULT_INSTANCE
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.application.dispatcher import Dispatcher
 from tau_personal.runtime.alwayson_environment import AlwaysOnBinding
-from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
+from tau_personal.runtime.diagnostics import (
+    Diagnostic,
+    Reason,
+    SafeFailure,
+    Stage,
+    exception_diagnostic,
+)
 from tau_personal.runtime.memory_runtime import MemoryRuntime
 from tau_personal.runtime.timers import TimerLoop, iso_utc, utc_now
 from tau_personal.runtime.worker import Worker
@@ -158,6 +165,7 @@ class Service:
             await self.bootstrap(self, prepared)
             if self.store is None or self.worker is None:
                 raise ValueError("Incomplete Service assembly")
+            require_runtime_safe(self.store.db, self.store.approval_access)
             if (
                 self.worker.query is not None
                 or self.worker.store is not self.store
@@ -223,7 +231,7 @@ class Service:
             if isinstance(error, Exception) and not isinstance(
                 error, (AdapterFailure, SafeFailure)
             ):
-                raise SafeFailure(Diagnostic(Stage.STATE, Reason.UNKNOWN)) from None
+                raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
             raise
 
     async def receive(self) -> None:

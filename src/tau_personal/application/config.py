@@ -55,6 +55,7 @@ def load_config(path: Path) -> Config:
             "system_prompt_file",
             "alwayson_enabled",
             "alwayson_timezone",
+            "approvals_enabled",
         },
         "collector": {"enabled", "entrypoint", "config_file"},
         "memory": {
@@ -80,6 +81,12 @@ def load_config(path: Path) -> Config:
         table = data.get(name, {})
         if not isinstance(table, dict) or set(table) - keys:
             raise ConfigError(name)
+
+    approvals = data.get("runtime", {}).get("approvals_enabled", False)
+    if type(approvals) is not bool:
+        raise ConfigError("runtime.approvals_enabled", Reason.INVALID)
+    if approvals:
+        raise ConfigError("runtime.approvals_enabled", Reason.APPROVAL_NOT_READY)
 
     def text(table: str, key: str) -> str:
         value = data.get(table, {}).get(key)

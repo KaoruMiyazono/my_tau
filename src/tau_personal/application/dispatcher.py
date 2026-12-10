@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections.abc import Callable, Sequence
 
+from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import SendOutcome
 from tau_personal.alwayson.ports import Sender
 from tau_personal.alwayson.schema import DEFAULT_INSTANCE, DEFAULT_ROUTE
@@ -21,6 +22,7 @@ class Dispatcher:
         *,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        require_runtime_safe(store.db, store.approval_access)
         self.store, self.clock = store, clock
         self.senders = {sender.instance_id: sender for sender in senders}
         if len(self.senders) != len(senders):

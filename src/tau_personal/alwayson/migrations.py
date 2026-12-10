@@ -9,6 +9,13 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
+from tau_personal.alwayson.approval_schema import (
+    APPROVAL_TABLES,
+    RUN_ADDITIONS,
+    V3_INDEXES,
+    V3_TABLES,
+    V3_TRIGGERS,
+)
 from tau_personal.alwayson.models import BindingMismatch, LegacyBinding, ServiceScope
 from tau_personal.alwayson.schema import (
     DEFAULT_CONVERSATION,
@@ -61,9 +68,9 @@ def _known(db: sqlite3.Connection, version: str | None) -> bool:
         if version is not None:
             raise SchemaFailure()
         return False
-    expected = V2_TABLES if version == "2" else V1_TABLES
+    expected = V3_TABLES if version == "3" else V2_TABLES if version == "2" else V1_TABLES
     names = set(tables)
-    if version not in {None, "1", "2"} or (
+    if version not in {None, "1", "2", "3"} or (
         names != set(expected)
         and not (
             version in {None, "1"} and names == {"meta", "requests", "session_numbers", "outbox"}
@@ -76,7 +83,9 @@ def _known(db: sqlite3.Connection, version: str | None) -> bool:
         raise SchemaFailure()
     indexes = _objects(db, "index")
     wanted = (
-        INDEXES
+        V3_INDEXES
+        if version == "3"
+        else INDEXES
         if version == "2"
         else {name: INDEXES[name] for name in ("events_status", "timers_due", "runs_status")}
         if "events" in names
@@ -87,9 +96,10 @@ def _known(db: sqlite3.Connection, version: str | None) -> bool:
     }:
         raise SchemaFailure()
     triggers = _objects(db, "trigger")
-    if version == "2":
-        # Extra V2 test/operator triggers remain intact; core mirror definitions must match.
-        if any(_normal(triggers.get(name, "")) != _normal(sql) for name, sql in TRIGGERS.items()):
+    if version in {"2", "3"}:
+        # Additive upgrade preserves operator triggers; required core definitions must match.
+        required = V3_TRIGGERS if version == "3" else TRIGGERS
+        if any(_normal(triggers.get(name, "")) != _normal(sql) for name, sql in required.items()):
             raise SchemaFailure()
     elif triggers:
         # Do not silently discard unknown old triggers during table replacement.
@@ -286,6 +296,35 @@ def _verify(db: sqlite3.Connection) -> None:
         raise SchemaFailure()
 
 
+def _upgrade_v3(db: sqlite3.Connection) -> None:
+    for name, ddl in RUN_ADDITIONS.items():
+        db.execute(f"ALTER TABLE runs ADD COLUMN {name} {ddl}")
+    _checkpoint(db, "v3:columns")
+    for ddl in APPROVAL_TABLES.values():
+        db.execute(ddl)
+    for name, ddl in V3_INDEXES.items():
+        if name not in INDEXES:
+            db.execute(ddl)
+    for name, ddl in V3_TRIGGERS.items():
+        if name not in TRIGGERS:
+            db.execute(ddl)
+    _checkpoint(db, "v3:tables")
+
+
+def _verify_v3(db: sqlite3.Connection) -> None:
+    if db.execute("""SELECT 1 FROM approval_requests a JOIN runs r ON r.id=a.run_id
+       LEFT JOIN approval_slots s ON s.run_id=a.run_id
+       JOIN channel_bindings c ON c.id=r.origin_instance
+       WHERE a.scope_id!=c.scope_id OR a.conversation_id!=r.conversation_id
+       OR (s.run_id IS NULL AND r.phase!='approval_recorded')
+       OR (s.run_id IS NOT NULL AND
+           (s.scope_id!=a.scope_id OR s.conversation_id!=a.conversation_id))
+       OR (a.ready_at IS NULL)!=(a.settled_native_anchor IS NULL)
+       OR (a.ready_at IS NULL)!=(a.settled_branch_hash IS NULL) LIMIT 1""").fetchone():
+        raise SchemaFailure()
+    _checkpoint(db, "v3:verified")
+
+
 def migrate(
     db: sqlite3.Connection,
     binding: LegacyBinding,
@@ -303,9 +342,15 @@ def migrate(
         if existing and meta.get("binding") != encoded:
             raise BindingMismatch()
         _checkpoint(db, "validated")
-        if version == "2":
+        if version in {"2", "3"}:
             _scope(db, encoded, binding, scope, adopt_legacy_scope)
             _verify(db)
+            if version == "2":
+                _upgrade_v3(db)
+            _verify_v3(db)
+            if version == "2":
+                db.execute("INSERT OR REPLACE INTO meta VALUES('platform_schema','3')")
+                _checkpoint(db, "versioned")
             db.execute("COMMIT")
             return
         # Rebuild only known V1 tables. Base ledgers and alias sequence remain untouched.
@@ -348,8 +393,10 @@ def migrate(
             db.execute(ddl)
         _checkpoint(db, "backfilled")
         _verify(db)
+        _upgrade_v3(db)
+        _verify_v3(db)
         _checkpoint(db, "verified")
-        db.execute("INSERT OR REPLACE INTO meta VALUES('platform_schema','2')")
+        db.execute("INSERT OR REPLACE INTO meta VALUES('platform_schema','3')")
         _checkpoint(db, "versioned")
         db.execute("COMMIT")
     except BaseException:

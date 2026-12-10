@@ -9,6 +9,7 @@ from enum import StrEnum
 import httpx
 
 from tau_agent.messages import AssistantMessage
+from tau_personal.alwayson.approval_models import ApprovalFailure
 from tau_personal.memory.models import MemoryFailure
 
 
@@ -40,6 +41,8 @@ class Reason(StrEnum):
     INVALID = "字段格式/类型/取值无效"
     BUDGET = "输出必须为正整数且小于显式上下文窗口"
     RESOURCE = "资源/扩展开关缺少相应许可"
+    APPROVAL_NOT_READY = "审批闭环尚未就绪，不能启用"
+    APPROVAL_PENDING = "存在未决或执行未知审批，不能以关闭模式启动；须先明确核对处置"
     RESOURCE_EXISTS = "同名资源已存在且内容不同，未覆盖"
     RESOURCE_PATH = "资源目标为符号链接或不受支持的位置，未写入"
     SKILL = "开发流 Skill 未安装或未启用；本次未调用模型"
@@ -103,6 +106,7 @@ CONFIG_FIELDS = frozenset(
         "runtime.system_prompt_file",
         "runtime.alwayson_enabled",
         "runtime.alwayson_timezone",
+        "runtime.approvals_enabled",
         "resources.extension_paths",
         "resources.trust_project",
         "resources.skills_enabled",
@@ -186,6 +190,15 @@ def model_diagnostic(message: AssistantMessage) -> Diagnostic:
 
 
 def exception_diagnostic(error: BaseException, stage: Stage) -> Diagnostic:
+    if isinstance(error, ApprovalFailure):
+        return Diagnostic(
+            stage,
+            Reason.APPROVAL_PENDING
+            if error.code == "unresolved"
+            else Reason.APPROVAL_NOT_READY
+            if error.code == "not_ready"
+            else Reason.STORAGE,
+        )
     if isinstance(error, MemoryFailure):
         return Diagnostic(Stage.MEMORY, Reason.STORAGE)
     if isinstance(error, SafeFailure):

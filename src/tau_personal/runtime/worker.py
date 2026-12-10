@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
+from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import EventRow, Route, SessionMode, Source
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.alwayson_environment import run_environment
@@ -102,6 +103,10 @@ class Worker:
     def start(self) -> None:
         if self.runner is not None or self.closing:
             raise RuntimeError("Worker may only be started once")
+        try:
+            require_runtime_safe(self.store.db, self.store.approval_access)
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         if self.event_factory is not None:
             try:
                 self.store.recover_events(

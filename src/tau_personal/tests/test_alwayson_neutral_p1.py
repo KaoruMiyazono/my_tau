@@ -97,7 +97,7 @@ def test_legacy_public_imports_are_identical_and_adapter_is_the_same_owner() -> 
 
 
 @pytest.mark.parametrize("facade", [False, True])
-def test_v2_schema_keeps_sqlite_policy_and_default_state(tmp_path: Path, facade: bool) -> None:
+def test_v3_schema_keeps_sqlite_policy_and_default_state(tmp_path: Path, facade: bool) -> None:
     state = (
         ChannelStore(tmp_path / "state.db", binding=BINDING)
         if facade
@@ -106,13 +106,13 @@ def test_v2_schema_keeps_sqlite_policy_and_default_state(tmp_path: Path, facade:
     try:
         assert state.db.execute(
             "SELECT value FROM meta WHERE key='platform_schema'"
-        ).fetchone() == ("2",)
+        ).fetchone() == ("3",)
         assert state.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert state.db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
         assert state.db.execute("PRAGMA user_version").fetchone()[0] == 0
         assert dict(state.db.execute("SELECT * FROM meta")) == {
             "binding": json.dumps([1, *BINDING], separators=(",", ":")),
-            "platform_schema": "2",
+            "platform_schema": "3",
         }
         assert state.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
     finally:

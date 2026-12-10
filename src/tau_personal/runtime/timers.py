@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from functools import partial
 from typing import NoReturn
 
+from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import Route, TimerRow
 from tau_personal.alwayson.ports import TimerStore
 from tau_personal.alwayson.schema import DEFAULT_CONVERSATION
@@ -122,6 +123,8 @@ def fire_timer(
 ) -> bool:
     """Insert first, then advance. No await between writes; one connection/event-loop owner."""
     now = as_utc(now)
+    if isinstance(store, PlatformStore):
+        require_runtime_safe(store.db, store.approval_access)
     if route is None and timer.conversation_id != DEFAULT_CONVERSATION:
         raise ValueError("Routed timers require a routed producer")
     current = store.get_timer(timer.id)
@@ -242,6 +245,8 @@ class TimerLoop:
 
     def step(self) -> int:
         try:
+            if isinstance(self._store, PlatformStore):
+                require_runtime_safe(self._store.db, self._store.approval_access)
             now = as_utc(self._now())
             queued = 0
             self.blocked = False

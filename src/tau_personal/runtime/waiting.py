@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from tau_personal.alwayson.approvals import ApprovalStore
 from tau_personal.alwayson.models import Route
 from tau_personal.alwayson.ports import WaitingStore
 from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
@@ -58,6 +59,13 @@ def list_waiting(store: WaitingStore, *, route: Route | None = None) -> list[Wai
                 ),
             )
         ]
+        if isinstance(store, PlatformStore):
+            items.extend(
+                WaitingItem(
+                    f"r{item.run_id}", item.expires_at, "待主人审批：" + item.tool_name, item.status
+                )
+                for item in ApprovalStore(store).waiting(route or store.default_route)
+            )
         # One stable ID per delivery group, including partially attempted groups.
         # Read metadata only: no SELECT text, not even for a local preview.
         rows = store.db.execute(
@@ -106,7 +114,7 @@ def cancel_waiting(
     if number > 2**63 - 1:
         return "待办编号无效。"
     if _TABLES[prefix] is None:
-        return "V1 尚不支持审批待办。"
+        return "审批取消尚不支持；须主人本地管理，当前审批闭环尚未就绪。"
     try:
         timer = store.get_timer(number) if prefix == "t" else None
         if route is not None:
@@ -137,6 +145,14 @@ def format_waiting_text(items: Sequence[WaitingItem], tz: str | None = None) -> 
         zone = zone_of(tz)
         lines = ["待办（本地预览；不是完整消息或对话历史）："]
         labels = {
+            "parked": "等待主人审批",
+            "approved_queued": "已批准待执行",
+            "executing_approved": "已开始执行",
+            "execution_unknown": "执行未知（不可自动重试）",
+            "denied": "已拒绝，待结果记录",
+            "expired": "已过期，待结果记录",
+            "tampered": "完整性异常，待核对",
+            "stale": "上下文变化，待核对",
             "pending": "等待",
             "failed": "发送失败（不自动重试）",
             "sent": "部分已发送",
@@ -163,7 +179,7 @@ def format_waiting_text(items: Sequence[WaitingItem], tz: str | None = None) -> 
                 # Timer zone is validated on insertion; never infer an IANA name from an offset.
                 zone_of(item.zone)
                 repeat += f"（规则时区 {item.zone}）"
-            if not re.fullmatch(r"[tm][1-9][0-9]{0,18}", item.id):
+            if not re.fullmatch(r"[tmr][1-9][0-9]{0,18}", item.id):
                 raise ValueError("Invalid waiting identifier")
             lines.append(
                 f"{item.id} | {when} | {labels.get(item.status, '未知状态')} {repeat} | "

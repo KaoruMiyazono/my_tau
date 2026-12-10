@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
+from tau_personal.alwayson.approval_guards import require_disabled_safe
 from tau_personal.alwayson.events import AlwaysOnStore
 from tau_personal.alwayson.models import BindingMismatch, Delivery, LegacyBinding, ServiceScope
 from tau_personal.alwayson.ports import DeliveryEncoder
@@ -24,6 +25,7 @@ class PlatformStore(AlwaysOnStore):
         encode_delivery: DeliveryEncoder,
         scope: ServiceScope | None = None,
         adopt_legacy_scope: bool = False,
+        approval_access: Literal["disabled", "inspect"] = "disabled",
     ) -> None:
         if (
             type(adopt_legacy_scope) is not bool
@@ -31,6 +33,9 @@ class PlatformStore(AlwaysOnStore):
             and not isinstance(scope, ServiceScope)
         ):
             raise ValueError("Invalid explicit service scope")
+        if approval_access not in {"disabled", "inspect"}:
+            raise ValueError("Unsupported approval access")
+        self._approval_access = approval_access
         self._legacy_binding, self._requested_scope = binding, scope
         self._adopt_legacy_scope = adopt_legacy_scope
         self._encoders = {DEFAULT_INSTANCE: encode_delivery}
@@ -40,6 +45,8 @@ class PlatformStore(AlwaysOnStore):
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self._initialize_alwayson()
+            if approval_access == "disabled":
+                require_disabled_safe(self.db)
         except BaseException as error:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
@@ -47,6 +54,10 @@ class PlatformStore(AlwaysOnStore):
             if isinstance(error, BindingMismatch):
                 raise self._binding_failure() from None
             raise
+
+    @property
+    def approval_access(self) -> Literal["disabled", "inspect"]:
+        return self._approval_access
 
     def _binding_failure(self) -> Exception:
         return BindingMismatch()

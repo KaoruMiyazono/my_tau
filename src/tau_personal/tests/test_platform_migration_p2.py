@@ -40,7 +40,7 @@ def test_independent_old_four_and_seven_table_upgrades_preserve_every_original_c
     before = dump(path)
     state = opened(path)
     try:
-        assert dict(state.db.execute("SELECT * FROM meta"))["platform_schema"] == "2"
+        assert dict(state.db.execute("SELECT * FROM meta"))["platform_schema"] == "3"
         for table in ("requests", "session_numbers"):
             assert list(state.db.execute(f"SELECT * FROM {table} ORDER BY 1")) == before[table]
         for table, columns in LEGACY_COLUMNS.items():
@@ -115,7 +115,7 @@ def test_failure_at_each_upgrade_boundary_rolls_back_every_table_and_sequence(
     assert dump(path) == before
     monkeypatch.undo()
     opened(path).aclose()
-    assert {str(row[0]): row[1] for row in dump(path)["meta"]}["platform_schema"] == "2"
+    assert {str(row[0]): row[1] for row in dump(path)["meta"]}["platform_schema"] == "3"
 
 
 @pytest.mark.parametrize(
@@ -244,10 +244,8 @@ def test_migration_does_not_enable_or_parse_reserved_pending_calls(tmp_path: Pat
         assert state.db.execute(
             "SELECT pending_call,pending_hash FROM runs WHERE id=1"
         ).fetchone() == ("SYNTHETIC_RESERVED_CALL", "SYNTHETIC_RESERVED_HASH")
-        assert (
-            state.db.execute("SELECT 1 FROM sqlite_master WHERE name='approvals'").fetchone()
-            is None
-        )
+        assert state.db.execute("SELECT COUNT(*) FROM approvals").fetchone() == (0,)
+        assert state.db.execute("SELECT COUNT(*) FROM approval_requests").fetchone() == (0,)
         with pytest.raises(ValueError):
             state.insert_event("approval", "invented", "main", "prompt", {}, T0)
     finally:
