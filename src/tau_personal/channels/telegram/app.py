@@ -1,4 +1,4 @@
-"""Owner-only Telegram frontend and delivery supervisor for CodingSession."""
+"""Compatibility facade: Telegram commands over the single neutral Service owner."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from typing import Any, cast
 from uuid import uuid4
 
 from tau_agent.provider import ModelProvider
+from tau_personal.alwayson.models import PreparedSource, VerifiedInbound
+from tau_personal.alwayson.schema import DEFAULT_INSTANCE
+from tau_personal.alwayson.store import PlatformStore
+from tau_personal.application.service import Service
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
+from tau_personal.channels.telegram.sender import TelegramSender
+from tau_personal.channels.telegram.source import TelegramSource
 from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime.alwayson_environment import AlwaysOnBinding
 from tau_personal.runtime.diagnostics import (
@@ -22,23 +28,9 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
-from tau_personal.runtime.direct_queries import (
-    HEALTH_USAGE,
-    WAITING_USAGE,
-    WATCH_USAGE,
-    QueryOperation,
-    execute_query,
-    health_arguments,
-)
+from tau_personal.runtime.direct_queries import WAITING_USAGE, QueryOperation, execute_query
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
-from tau_personal.runtime.memory_commands import (
-    USAGE as MEMORY_USAGE,
-)
-from tau_personal.runtime.memory_commands import (
-    execute_command,
-    failure_text,
-    parse_command,
-)
+from tau_personal.runtime.memory_commands import execute_command, failure_text, parse_command
 from tau_personal.runtime.memory_consolidation import ConsolidationClient
 from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_runtime import MemoryRuntime
@@ -81,8 +73,6 @@ class Application:
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
     ) -> None:
-        if any(type(v) is not int or v <= 0 for v in (user_id, chat_id)):
-            raise ValueError("Explicit owner/private chat required")
         if (settings.alwayson_enabled and factory is not None) or (
             not settings.alwayson_enabled and event_factory is not None
         ):
@@ -104,28 +94,85 @@ class Application:
             )
         ):
             raise SafeFailure(Diagnostic(Stage.MEMORY, Reason.RESOURCE))
-        self.consolidator, self.allow_consolidation = consolidator, allow_consolidation
-        self.gate = gate
         self.settings, self.provider, self.peer = settings, provider, peer
-        self.user_id, self.chat_id = user_id, chat_id
-        self.clock = clock
-        self.started_at = int(clock())
-        self.username = ""
-        self.store: ChannelStore | None = None
-        self.worker: Worker | None = None
-        self.query_worker: Worker | None = None
-        self.sender: asyncio.Task[None] | None = None
-        self.poller: asyncio.Task[None] | None = None
-        self.timer_loop: TimerLoop | None = None
-        self.timer_runner: asyncio.Task[None] | None = None
-        self.alwayson: AlwaysOnBinding | None = None
-        self.memory: MemoryRuntime | None = None
+        self.user_id, self.chat_id, self.clock = user_id, chat_id, clock
+        self.gate, self.consolidator, self.allow_consolidation = (
+            gate,
+            consolidator,
+            allow_consolidation,
+        )
         self.event_factory = event_factory or self._open_event_host
-        self.wait_fn, self.batch_wait = wait_fn, batch_wait
-        self._close_task: asyncio.Task[None] | None = None
         self.factory = factory or self._open_host
         self.resume_factory = self._resume_host if factory is None else None
-        self.last_delivery: TelegramError | None = None
+        self.wait_fn, self.batch_wait = wait_fn, batch_wait
+        self.source = TelegramSource(
+            peer,
+            user_id=user_id,
+            chat_id=chat_id,
+            workspace=str(settings.cwd.resolve()),
+            clock=clock,
+        )
+        self.delivery_adapter = TelegramSender(peer, chat_id)
+        self.service = Service(
+            [self.source],
+            [self.delivery_adapter],
+            self._assemble,
+            local_handler=self._accept,
+            clock=clock,
+            now=self._now,
+        )
+
+    @property
+    def _close_task(self) -> asyncio.Task[None] | None:
+        return self.service._close_task
+
+    @property
+    def store(self) -> PlatformStore | None:
+        return self.service.store
+
+    @property
+    def worker(self) -> Worker | None:
+        return self.service.worker
+
+    @property
+    def query_worker(self) -> Worker | None:
+        return self.service.query_worker
+
+    @property
+    def sender(self) -> asyncio.Task[None] | None:
+        return self.service.sender
+
+    @property
+    def poller(self) -> asyncio.Task[None] | None:
+        return self.service.pollers[0] if self.service.pollers else None
+
+    @property
+    def timer_loop(self) -> TimerLoop | None:
+        return self.service.timer_loop
+
+    @property
+    def timer_runner(self) -> asyncio.Task[None] | None:
+        return self.service.timer_runner
+
+    @property
+    def alwayson(self) -> AlwaysOnBinding | None:
+        return self.service.alwayson
+
+    @property
+    def memory(self) -> MemoryRuntime | None:
+        return self.service.memory
+
+    @property
+    def username(self) -> str:
+        return self.source.username
+
+    @property
+    def started_at(self) -> int:
+        return self.source.started_at
+
+    @property
+    def last_delivery(self) -> TelegramError | None:
+        return self.delivery_adapter.last_error
 
     async def _open_host(self) -> CodingSessionHost:
         assert self.store is not None
@@ -172,67 +219,51 @@ class Application:
         assert self.store is not None
         return self.store.event_backlog() < 8 and self.store.counts()[0] < 32
 
-    # Open a new coding session host.
-    async def start(self) -> None:
-        if self.store is not None or self._close_task is not None:
-            raise RuntimeError("Frontend may only be started once")
-        # 先鉴权
-        bot_id, self.username = await self.peer.identity()
-        await self.peer.ensure_polling()
+    async def _assemble(self, service: Service, prepared: tuple[PreparedSource, ...]) -> None:
+        binding = prepared[0].legacy_binding
+        assert binding is not None
         root = self.settings.data_dir
         if any(
             (root / name).exists() for name in ("routes.jsonl", "requests", "telegram", "sessions")
         ):
             raise SafeFailure(Diagnostic(Stage.STATE, Reason.LEGACY))
-        try:
-            self.store = ChannelStore(
-                root / "telegram.sqlite3",
-                binding=(bot_id, self.user_id, self.chat_id, str(self.settings.cwd.resolve())),
+        service.store = ChannelStore(root / "telegram.sqlite3", binding=binding)
+        service.store.recover()
+        if self.settings.memory is not None:
+            service.memory = MemoryRuntime(self.settings.memory)
+            await service.memory.start()
+        if self.settings.alwayson_enabled:
+            service.worker = Worker(
+                service.store,
+                None,
+                event_factory=self.event_factory,
+                now_fn=self._now,
+                wait_fn=self.wait_fn,
+                batch_wait=self.batch_wait,
             )
+            service.timer_loop = TimerLoop(
+                service.store,
+                on_event_queued=service.worker.wake,
+                now_fn=self._now,
+                wait_fn=self.wait_fn,
+                can_queue=self._timer_capacity,
+            )
+            service.alwayson = AlwaysOnBinding(
+                service.store, service.timer_loop.wake, self._now, self.settings.alwayson_timezone
+            )
+        else:
+            service.worker = Worker(service.store, self.factory, resume_factory=self.resume_factory)
+        service.query_worker = Worker(service.store, None, query=self._query)
+
+    async def start(self) -> None:
+        if self.service.started or self.service._close_task is not None:
+            raise RuntimeError("Frontend may only be started once")
+        try:
+            await self.service.start()
+        except (SafeFailure, TelegramError):
+            raise
         except Exception as error:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
-        try:
-            self.store.recover()
-            if self.settings.memory is not None:
-                self.memory = MemoryRuntime(self.settings.memory)
-                await self.memory.start()
-            if self.settings.alwayson_enabled:
-                self.worker = Worker(
-                    self.store,
-                    None,
-                    event_factory=self.event_factory,
-                    now_fn=self._now,
-                    wait_fn=self.wait_fn,
-                    batch_wait=self.batch_wait,
-                )
-                self.timer_loop = TimerLoop(
-                    self.store,
-                    on_event_queued=self.worker.wake,
-                    now_fn=self._now,
-                    wait_fn=self.wait_fn,
-                    can_queue=self._timer_capacity,
-                )
-                self.alwayson = AlwaysOnBinding(
-                    self.store, self.timer_loop.wake, self._now, self.settings.alwayson_timezone
-                )
-            else:
-                self.worker = Worker(self.store, self.factory, resume_factory=self.resume_factory)
-            self.worker.start()
-            self.query_worker = Worker(self.store, None, query=self._query)
-            self.query_worker.start()
-            self.sender = asyncio.create_task(self._send_loop(), name="personal-telegram-sender")
-            if self.timer_loop is not None:
-                self.timer_runner = asyncio.create_task(
-                    self.timer_loop.run_forever(), name="personal-timer-loop"
-                )
-        except BaseException as error:
-            try:
-                await self.aclose()
-            finally:
-                self.store = None
-            if isinstance(error, Exception):
-                raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
-            raise
 
     async def _query(self, kind: QueryOperation, text: str) -> RunResult:
         if kind == "memory":
@@ -250,7 +281,7 @@ class Application:
                     return RunResult(True, reply + "\n此命令不进入原生对话；结果保留在 Telegram。")
                 operation_key = "local-command:" + uuid4().hex
                 reply = await self.memory.call(
-                    lambda service: execute_command(service, command, key=operation_key)
+                    lambda s: execute_command(s, command, key=operation_key)
                 )
                 return RunResult(
                     True,
@@ -288,88 +319,24 @@ class Application:
         return await execute_query(self.settings.watch_data_root, kind, text)
 
     def _authorized(self, message: dict[str, Any]) -> bool:
-        sender, chat = message.get("from"), message.get("chat")
-        return (
-            isinstance(sender, dict)
-            and isinstance(chat, dict)
-            and type(sender.get("id")) is int
-            and sender["id"] == self.user_id
-            and sender.get("is_bot") is False
-            and type(chat.get("id")) is int
-            and chat["id"] == self.chat_id
-            and chat.get("type") == "private"
-            and type(message.get("date")) is int
-            and message["date"] >= self.started_at
-            and type(message.get("message_id")) is int
-            and message["message_id"] > 0
-        )
+        return self.source.authorized(message)
 
     async def handle(self, update: dict[str, Any]) -> None:
+        if self.service.accepting:
+            await self.source.handle(update, self.service.ingresses[DEFAULT_INSTANCE])
+
+    async def _accept(self, message: VerifiedInbound) -> None:
         assert self.store is not None and self.worker is not None and self.query_worker is not None
-        uid = update.get("update_id")
-        if type(uid) is not int or uid < 0:
+        mid, kind, text, page = (
+            int(message.external_id),
+            message.operation,
+            message.text,
+            message.page,
+        )
+        if message.rejection is not None:
+            if self.store.claim(mid, "unsupported", text) == "new":
+                self.store.finish(mid, "rejected", message.rejection)
             return
-        message = update.get("message")
-        if not isinstance(message, dict) or not self._authorized(message):
-            self.store.advance(uid)
-            return
-        mid, text = message["message_id"], message.get("text")
-        if not isinstance(text, str):
-            self.store.advance(uid)
-            return
-        kind = "prompt"
-        page = 1
-        if text.startswith("/"):
-            name, *args = text.split(maxsplit=1)
-            base, sep, suffix = name.partition("@")
-            if sep and suffix.casefold() != self.username.casefold():
-                self.store.advance(uid)
-                return
-            kind = base[1:].casefold()
-            if kind == "memory":
-                try:
-                    parse_command(args[0] if args else "")
-                except Exception:
-                    if self.store.claim(mid, "unsupported", text) == "new":
-                        self.store.finish(mid, "rejected", MEMORY_USAGE)
-                    self.store.advance(uid)
-                    return
-                text = args[0].strip()
-            elif kind == "waiting" and (
-                not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
-            ):
-                text = args[0].strip() if args else ""
-            elif kind == "watch" and not args:
-                text = ""
-            elif kind == "health" and args and health_arguments(args[0]) is not None:
-                text = " ".join(args[0].split())
-            elif kind == "session" and (
-                not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
-            ):
-                page = int(args[0]) if args else 1
-            elif kind == "resume" and args and re.fullmatch(r"[1-9][0-9]{0,8}", args[0].strip()):
-                text = args[0].strip()
-            elif kind == "skill:development-workflow" and args and args[0].strip():
-                kind = "prompt"
-                text = "/skill:development-workflow " + args[0].strip()
-            elif args or kind not in {"start", "help", "status", "cancel", "new", "compact"}:
-                if self.store.claim(mid, "unsupported", text) == "new":
-                    reply = (
-                        "用法：/session 或 /session 正整数页码；用 /resume 编号恢复。"
-                        if kind == "session"
-                        else "用法：/resume 正整数编号；先用 /session 查看。"
-                        if kind == "resume"
-                        else WAITING_USAGE
-                        if kind == "waiting"
-                        else WATCH_USAGE
-                        if kind == "watch"
-                        else HEALTH_USAGE
-                        if kind == "health"
-                        else "不支持此命令/参数；用 /help 查看。"
-                    )
-                    self.store.finish(mid, "rejected", reply)
-                self.store.advance(uid)
-                return
         pending, _ = self.store.counts()
         if (
             kind in {"watch", "health", "memory"}
@@ -383,11 +350,7 @@ class Application:
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":
                 try:
-                    current = (
-                        self.worker.host.session.session_id
-                        if self.worker.host is not None
-                        else None
-                    )
+                    current = self.worker.host.session.session_id if self.worker.host else None
                     reply = list_sessions_text(
                         self.settings,
                         numbers_for=self.store.session_numbers,
@@ -399,13 +362,16 @@ class Application:
                 except sqlite3.Error as error:
                     raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
                 except Exception as error:
-                    reply = exception_diagnostic(error, Stage.STATE).status_text()
-                    status = "rejected"
+                    reply, status = (
+                        exception_diagnostic(error, Stage.STATE).status_text(),
+                        "rejected",
+                    )
                 self.store.finish(mid, status, reply)
         elif kind in {"help", "start", "status"}:
             if self.store.claim(mid, kind, "") == "new":
-                reply = HELP if kind != "status" else self.status_text()
-                self.store.finish(mid, "succeeded", reply)
+                self.store.finish(
+                    mid, "succeeded", HELP if kind != "status" else self.status_text()
+                )
         elif kind == "cancel":
             self.worker.cancel(mid)
         elif kind in {"prompt", "compact", "new", "resume"}:
@@ -415,7 +381,6 @@ class Application:
                     self.worker.wake()
             else:
                 self.worker.submit(mid, cast(Operation, kind), normalized)
-        self.store.advance(uid)
 
     def status_text(self) -> str:
         assert self.store is not None and self.worker is not None
@@ -439,7 +404,7 @@ class Application:
                 if self.memory.config.auto_recall
                 else "已启用，仅显式操作；无自动召回/巩固。"
             )
-            if self.memory is not None
+            if self.memory
             else "关闭。"
         )
         if (
@@ -459,126 +424,28 @@ class Application:
         return text
 
     async def send_one(self) -> bool:
-        assert self.store is not None
-        delivery = self.store.take(self.clock())
-        if delivery is None:
-            return False
         try:
-            await self.peer.send(self.chat_id, delivery.text)
-        except TelegramError as error:
-            self.last_delivery = error
-            if error.code == 429 and error.retry_after is not None:
-                self.store.retry(delivery, self.clock() + error.retry_after)
-            else:
-                self.store.failed(delivery, uncertain=error.uncertain)
-            if error.fatal:
-                raise
-        else:
-            self.store.sent(delivery)
-        return True
-
-    async def _send_loop(self) -> None:
-        while True:
-            if not await self.send_one():
-                await asyncio.sleep(0.05)
-
-    async def _poll_loop(self) -> None:
-        assert self.store is not None
-        delay = 1
-        while True:
-            try:
-                updates = await self.peer.updates(self.store.offset)
-            except TelegramError as error:
-                if error.fatal:
-                    raise
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 30)
-                continue
-            delay = 1
-            for update in updates:
-                await self.handle(update)
-            if not updates:
-                await asyncio.sleep(0.1)
+            return await self.service.send_one()
+        except SafeFailure:
+            if self.last_delivery is not None and self.last_delivery.fatal:
+                raise self.last_delivery from None
+            raise
 
     async def run(self) -> None:
         try:
             await self.start()
-            assert (
-                self.worker is not None
-                and self.worker.runner is not None
-                and self.sender is not None
-                and self.query_worker is not None
-                and self.query_worker.runner is not None
-            )
-            self.poller = asyncio.create_task(self._poll_loop(), name="personal-telegram-poller")
-            supervised = {self.poller, self.sender, self.worker.runner, self.query_worker.runner}
-            if self.timer_runner is not None:
-                supervised.add(self.timer_runner)
-            done, _ = await asyncio.wait(
-                supervised,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in done:
-                try:
-                    task.result()
-                except (SafeFailure, TelegramError):
-                    raise
-                except Exception as error:
-                    stage = (
-                        Stage.DELIVERY
-                        if task is self.sender
-                        else Stage.POLLING
-                        if task is self.poller
-                        else Stage.REQUEST
-                    )
-                    raise SafeFailure(exception_diagnostic(error, stage)) from None
-            raise RuntimeError("A supervised frontend task stopped unexpectedly")
+            await self.service.receive()
+            await self.service.supervise()
+        except SafeFailure:
+            if self.last_delivery is not None and self.last_delivery.fatal:
+                raise self.last_delivery from None
+            raise
+        except TelegramError:
+            raise
+        except Exception as error:
+            raise SafeFailure(exception_diagnostic(error, Stage.REQUEST)) from None
         finally:
             await self.aclose()
 
-    async def _close(self) -> None:
-        # Revoke tools and stop producers before draining consumers; DB closes last.
-        if self.alwayson is not None:
-            self.alwayson.active = False
-        if self.timer_loop is not None:
-            self.timer_loop.stop()
-        if self.poller is not None:
-            self.poller.cancel()
-        producers = [task for task in (self.poller, self.timer_runner) if task is not None]
-        await asyncio.gather(*producers, return_exceptions=True)
-        try:
-            workers = [worker for worker in (self.worker, self.query_worker) if worker is not None]
-            results = await asyncio.gather(
-                *(worker.aclose() for worker in workers), return_exceptions=True
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-        except Exception as error:
-            raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
-        finally:
-            if self.sender is not None:
-                self.sender.cancel()
-                await asyncio.gather(self.sender, return_exceptions=True)
-            try:
-                if self.memory is not None:
-                    await self.memory.aclose()
-            finally:
-                if self.store is not None:
-                    try:
-                        self.store.aclose()
-                    except Exception as error:
-                        raise SafeFailure(exception_diagnostic(error, Stage.SHUTDOWN)) from None
-
     async def aclose(self) -> None:
-        if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close(), name="personal-frontend-close")
-        cancelled = False
-        while not self._close_task.done():
-            try:
-                await asyncio.shield(self._close_task)
-            except asyncio.CancelledError:
-                cancelled = True
-        self._close_task.result()
-        if cancelled:
-            raise asyncio.CancelledError
+        await self.service.aclose()

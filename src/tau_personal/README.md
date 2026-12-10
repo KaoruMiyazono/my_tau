@@ -21,10 +21,10 @@ Telegram HTTP / authorization / durable requests + delivery
 ```text
 src/tau_personal/
   __init__.py / __main__.py  # SDK 导出与稳定模块入口
-  application/              # CLI、显式配置、启动资源
+  application/              # CLI、显式配置、统一 async Service/Dispatcher、启动资源
   runtime/                  # native host、单 owner Worker、采集子进程/服务监督
   alwayson/                 # 中立平台 owner、V2 迁移/路由/去重、DTO 与小型 Protocol
-  channels/telegram/        # 授权、HTTP、分段/诊断与平台库兼容入口
+  channels/telegram/        # Source 鉴权/解析/poll、Sender、HTTP/分段、兼容 façade
   memory/                   # 通道无关 SQLite 记忆服务（分片接入中）
   examples/                 # 公开配置示例
   extensions/               # 原生 ExtensionAPI 装配的只读腕表领域工具
@@ -171,6 +171,8 @@ PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_a
 **P1 中立状态边界已完成**，见 [041](dev-notes/041-alwayson-neutral-boundaries.md)：`alwayson/PlatformStore` 是唯一连接 owner，旧 `ChannelStore` 以同一实例继承并注入原 Telegram 分段/诊断；DTO/校验保持兼容 re-export。Timers/Waiting 使用小型 Protocol，共享 runtime 不再 import Telegram 状态层。
 
 **P2 V2 存储迁移/路由元数据已完成**，见 [042](dev-notes/042-platform-v2-migration-and-routing.md)：已知旧四表/七表库在短事务内升级，保留原 ID/列/发送状态/序列；新 scope、实例、conversation/reply/native 路由、游标与入口 receipts 有外键/版本/去重边界。默认旧调用仍只消费默认 Telegram 路由，历史会话归属持久保留并过滤 `/session`/`/resume`。新增 51 项回归，包含真实一次性进程竞争/崩溃；并未交付 P3 的多通道 Source/Sender/Worker 装配或真实 Web。
+
+**P3 Source/Sender/Service 已离线完成**，见 [043](dev-notes/043-async-service-sources-and-senders.md)：旧 `Application.start/handle/send_one/aclose` 委托同一中立 Service，不另开平台连接；Source 先鉴权/解析，经可撤销 Ingress 准入，唯一 Dispatcher 领取并分通道投递。SDK 显式多通道装配需 ServiceScope 和 routed Always-On Worker/Timers；原生历史按 conversation/mode 隔离，Host 缓存最多 4 个 conversation，定时任务返回原路由。默认仍只有 Telegram，所有旧命令和独立本地查询队列保留。新增 66 项测试，个人 881 / 全量 UTC 3128 passed、2 skipped。没有新增真实 Web/监听端口或产品多通道配置开关；非默认 SDK 入口目前仅支持普通 prompt，不把任意本地命令/审批答案交给模型。审批与完整 P7 验收仍未交付。
 
 **未来获授权启动时会原位升级平台 schema**，即使主动模式关闭；本轮没有打开真实平台库。仍用 `telegram.sqlite3`/`telegram.lock`、FULL，不擅改 journal_mode；升级后不应运行旧二进制写新库，不提供自动降级/重放。SDK 新通道 API 需显式 `ServiceScope(owner,canonical workspace)`，隐式旧兼容身份不能扩权；已经升级成隐式 scope 的库需另外显式确认 adopt，不从 Bot ID 猜 memory.owner。审批开关、规则、r 待办仍未实现，D7 默认不自动调用模型解释；未操作真实配置/模型/服务。
 

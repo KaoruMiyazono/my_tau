@@ -269,7 +269,12 @@ class AlwaysOnStore(RoutingStore):
             )
 
     def claim_batchable_prompts(
-        self, session_mode: SessionMode, *, limit: int = 8, remaining_chars: int | None = None
+        self,
+        session_mode: SessionMode,
+        *,
+        limit: int = 8,
+        remaining_chars: int | None = None,
+        route: Route | None = None,
     ) -> list[EventRow]:
         """Claim a bounded contiguous prefix; commands and other modes are barriers."""
         _mode(session_mode)
@@ -279,19 +284,27 @@ class AlwaysOnStore(RoutingStore):
             type(remaining_chars) is not int or not 0 <= remaining_chars <= 16000
         ):
             raise ValueError("Invalid remaining batch budget")
+        if route is not None:
+            self.check_route(route)
         with self._atomic():
+            where = " AND conversation_id=?" if route is None else ""
             rows = self.db.execute(
-                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending' "
-                "AND conversation_id=? ORDER BY id LIMIT ?",
-                (
-                    DEFAULT_CONVERSATION,
-                    limit,
-                ),
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending'{where} "
+                "ORDER BY id LIMIT ?",
+                (DEFAULT_CONVERSATION, limit) if route is None else (limit,),
             ).fetchall()
             result = []
             for row in rows:
                 event = _event(row)
-                if event.session_mode != session_mode or not event.batchable:
+                if (
+                    event.session_mode != session_mode
+                    or not event.batchable
+                    or route is not None
+                    and (
+                        event.route_id != route.route_id
+                        or event.origin_instance != route.instance_id
+                    )
+                ):
                     break
                 cost = len(str(event.payload["text"])) + 2
                 if remaining_chars is not None:
@@ -463,16 +476,19 @@ class AlwaysOnStore(RoutingStore):
                 for sql, values in statements:
                     self.db.execute(sql, values)
 
-    def recover_events(self, now_iso: str | None = None) -> int:
+    def recover_events(self, now_iso: str | None = None, *, routed: bool = False) -> int:
         """Never rerun an execution-started timer; only unstarted timer claims may return."""
         stamp = utc_stamp(
             now_iso if now_iso is not None else datetime.now(UTC).isoformat(timespec="microseconds")
         )
+        if routed:
+            self._explicit()
+        where = "" if routed else " AND conversation_id=?"
+        context_values = () if routed else (DEFAULT_CONVERSATION,)
         with self._atomic():
             running = self._running_events()
             rows = self.db.execute(
-                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='claimed' AND conversation_id=?",
-                (DEFAULT_CONVERSATION,),
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='claimed'{where}", context_values
             ).fetchall()
             for raw in rows:
                 event = _event(raw)
@@ -499,15 +515,21 @@ class AlwaysOnStore(RoutingStore):
                     self.db.execute(
                         "UPDATE events SET status=?,payload='{}' WHERE id=?", (target, event.id)
                     )
-                    if event.source == "telegram":
-                        for sql, values in self._delivery_statements(
-                            f"event:{event.id}:restart",
-                            "重启恢复：事件执行未确认；未自动重做模型或工具。",
-                        ):
+                    if event.source in {"telegram", "web"}:
+                        key = f"event:{event.id}:restart"
+                        notice = "重启恢复：事件执行未确认；未自动重做模型或工具。"
+                        selected = self.route(event.route_id)
+                        statements = (
+                            self._delivery_statements(key, notice)
+                            if selected == self.default_route
+                            else self._delivery_statements(key, notice, route=selected)
+                        )
+                        for sql, values in statements:
                             self.db.execute(sql, values)
-            for run_id, started in self.db.execute(
-                "SELECT id,started_at FROM runs WHERE status='running' AND conversation_id=?",
-                (DEFAULT_CONVERSATION,),
+            for run_id, started, instance, route_id in self.db.execute(
+                "SELECT id,started_at,origin_instance,route_id FROM runs "
+                f"WHERE status='running'{where}",
+                context_values,
             ).fetchall():
                 self.db.execute(
                     "UPDATE runs SET status='failed',ended_at=? WHERE id=?",
@@ -516,7 +538,7 @@ class AlwaysOnStore(RoutingStore):
                 self.db.execute(
                     "UPDATE outbox SET status='obsolete' WHERE channel_instance=? "
                     "AND route_id=? AND group_key GLOB ? AND status='pending'",
-                    (DEFAULT_INSTANCE, self.default_route.route_id, f"run:{run_id}:progress:*"),
+                    (instance, route_id, f"run:{run_id}:progress:*"),
                 )
             return len(rows)
 
@@ -619,6 +641,25 @@ class AlwaysOnStore(RoutingStore):
             )
         ]
 
+    def due_routed_timers(self, now_iso: str, *, limit: int = 128) -> list[TimerRow]:
+        self._explicit()
+        utc_stamp(now_iso)
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError("Invalid timer batch")
+        return [
+            _timer(row)
+            for row in self.db.execute(
+                f"SELECT {TIMER_COLUMNS} FROM timers WHERE status='pending' AND due_at<=? "
+                "ORDER BY due_at,id LIMIT ?",
+                (now_iso, limit),
+            )
+        ]
+
+    def next_routed_timer_due(self) -> str | None:
+        self._explicit()
+        row = self.db.execute("SELECT MIN(due_at) FROM timers WHERE status='pending'").fetchone()
+        return str(row[0]) if row and row[0] is not None else None
+
     def next_timer_due(self) -> str | None:
         row = self.db.execute(
             "SELECT MIN(due_at) FROM timers WHERE status='pending' AND conversation_id=?",
@@ -648,19 +689,21 @@ class AlwaysOnStore(RoutingStore):
             == 1
         )
 
-    def cancel_waiting_item(self, prefix: str, item_id: int) -> bool:
+    def cancel_waiting_item(self, prefix: str, item_id: int, *, route: Route | None = None) -> bool:
         """Cancel future/unstarted work, never execution or externally attempted delivery."""
         _positive(item_id)
         if prefix not in {"t", "m", "r"}:
             raise ValueError("Invalid waiting namespace")
         if prefix == "r":
             return False
+        selected = route or self.default_route
+        self.check_route(selected)
         with self._atomic():
             if prefix == "t":
                 result = self.db.execute(
                     "UPDATE timers SET status='cancelled' WHERE id=? AND status='pending' "
                     "AND conversation_id=?",
-                    (item_id, DEFAULT_CONVERSATION),
+                    (item_id, selected.conversation_id),
                 )
                 if result.rowcount != 1:
                     return False
@@ -673,7 +716,7 @@ class AlwaysOnStore(RoutingStore):
                 return True
             row = self.db.execute(
                 "SELECT group_key FROM outbox WHERE id=? AND channel_instance=? AND route_id=?",
-                (item_id, DEFAULT_INSTANCE, self.default_route.route_id),
+                (item_id, selected.instance_id, selected.route_id),
             ).fetchone()
             if row is None:
                 return False
@@ -681,7 +724,7 @@ class AlwaysOnStore(RoutingStore):
                 r[0]
                 for r in self.db.execute(
                     "SELECT status FROM outbox WHERE channel_instance=? AND group_key=?",
-                    (DEFAULT_INSTANCE, row[0]),
+                    (selected.instance_id, row[0]),
                 )
             }
             if not statuses or not statuses <= {"pending", "failed"}:
@@ -690,7 +733,7 @@ class AlwaysOnStore(RoutingStore):
                 self.db.execute(
                     "UPDATE outbox SET status='cancelled' WHERE channel_instance=? AND group_key=? "
                     "AND status IN ('pending','failed')",
-                    (DEFAULT_INSTANCE, row[0]),
+                    (selected.instance_id, row[0]),
                 ).rowcount
                 > 0
             )

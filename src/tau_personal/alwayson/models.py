@@ -69,6 +69,55 @@ class Route:
     scope_id: str
 
 
+class AdapterFailure(RuntimeError):
+    """Adapters may propagate only fixed, explicitly safe protocol failures."""
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """Trusted adapter identity; not a logical memory/service owner."""
+
+    subject: str = field(repr=False)
+    private: bool
+    capabilities: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSource:
+    instance_id: str
+    kind: Literal["telegram", "web"]
+    principal: Principal
+    binding_ref: str = field(repr=False)
+    peer_ref: str = field(repr=False)
+    target_ref: str = field(repr=False)
+    legacy_binding: LegacyBinding | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedInbound:
+    """No caller-controlled owner, route, source or approval outcome fields."""
+
+    external_id: str
+    operation: str
+    text: str = field(default="", repr=False)
+    page: int = 1
+    rejection: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class IngressReceipt:
+    status: Literal["accepted", "duplicate", "conflict", "rejected", "closed"]
+    event_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SendOutcome:
+    status: Literal["sent", "refused", "retry_after", "uncertain", "fatal"]
+    diagnostic: str = ""  # fixed adapter classification only, never raw transport details
+    retry_after: int | None = None
+    uncertain: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class EventRow:
     id: int
@@ -88,7 +137,7 @@ class EventRow:
     def batchable(self) -> bool:
         text = self.payload.get("text")
         return (
-            self.source == "telegram"
+            self.source in {"telegram", "web"}
             and self.kind == "prompt"
             and isinstance(text, str)
             and bool(text.strip())

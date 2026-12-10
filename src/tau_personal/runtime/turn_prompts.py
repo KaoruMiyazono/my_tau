@@ -42,10 +42,24 @@ def render_turn_input(events: list[EventRow], *, now: datetime | None = None) ->
         raise ValueError("Invalid turn events")
     first = events[0]
     if any(
-        event.source != first.source or event.session_mode != first.session_mode for event in events
+        (
+            event.source,
+            event.session_mode,
+            event.origin_instance,
+            event.conversation_id,
+            event.route_id,
+        )
+        != (
+            first.source,
+            first.session_mode,
+            first.origin_instance,
+            first.conversation_id,
+            first.route_id,
+        )
+        for event in events
     ):
         raise ValueError("Mixed turn routes")
-    if first.source == "telegram":
+    if first.source in {"telegram", "web"}:
         if first.session_mode != "main" or any(event.kind != "prompt" for event in events):
             raise ValueError("Invalid Telegram turn")
         texts = [_text(event.payload.get("text")) for event in events]

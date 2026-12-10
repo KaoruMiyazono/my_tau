@@ -54,11 +54,19 @@ def setup(tau: ExtensionAPI) -> None:
             if name == "list_waiting":
                 if arguments:
                     raise ValueError("No arguments expected")
-                return _result(format_waiting_text(list_waiting(binding.store), binding.zone))
+                return _result(
+                    format_waiting_text(
+                        list_waiting(binding.store, route=lease.route), binding.zone
+                    )
+                )
             if name == "cancel_waiting":
                 if set(arguments) != {"id"} or not isinstance(arguments["id"], str):
                     raise ValueError("Invalid waiting arguments")
-                return _result(cancel_waiting(binding.store, arguments["id"], wake=binding.wake))
+                return _result(
+                    cancel_waiting(
+                        binding.store, arguments["id"], wake=binding.wake, route=lease.route
+                    )
+                )
             if set(arguments) - {"when", "note", "repeat", "interval_minutes", "isolated"} or not {
                 "when",
                 "note",
@@ -99,6 +107,7 @@ def setup(tau: ExtensionAPI) -> None:
                 interval_minutes=spec.interval_minutes,
                 local_time=spec.local_time,
                 zone=spec.zone,
+                route=lease.route,
             )
             if ident is None:
                 raise SafeFailure(Diagnostic(Stage.STATE, Reason.STORAGE))
@@ -115,7 +124,7 @@ def setup(tau: ExtensionAPI) -> None:
             return _result(
                 f"已建立 t{ident}，下次 {local}；规则时区 {spec.zone}；会话 {spec.session_mode}。"
                 + ("重复由平台维护，不要再次建立下一次。" if spec.repeat else "单次任务。")
-                + "届时会调用模型，可能产生费用；需要通知时会通过 Telegram 发送。"
+                + "届时会调用模型，可能产生费用；需要通知时会返回任务原会话。"
             )
         except ValueError:
             return _result(

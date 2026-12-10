@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from tau_personal.alwayson.models import Route
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 from tau_personal.runtime.timers import utc_now
@@ -32,6 +33,7 @@ class RunLease:
     run_id: int
     task: asyncio.Task[Any] | None = field(default_factory=asyncio.current_task, repr=False)
     active: bool = True
+    route: Route | None = None
 
 
 _BINDING: ContextVar[AlwaysOnBinding | None] = ContextVar("personal-alwayson-binding", default=None)
@@ -54,6 +56,10 @@ def binding_environment(binding: AlwaysOnBinding | None) -> Iterator[None]:
 @contextmanager
 def run_environment(store: PlatformStore, run_id: int | None) -> Iterator[None]:
     lease = RunLease(store, run_id) if run_id is not None else None
+    if lease is not None:
+        row = store.db.execute("SELECT route_id FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is not None:
+            lease.route = store.route(str(row[0]))
     token = _RUN.set(lease)
     try:
         yield

@@ -7,11 +7,13 @@ import math
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from functools import partial
 from typing import NoReturn
 
-from tau_personal.alwayson.models import TimerRow
+from tau_personal.alwayson.models import Route, TimerRow
 from tau_personal.alwayson.ports import TimerStore
 from tau_personal.alwayson.schema import DEFAULT_CONVERSATION
+from tau_personal.alwayson.store import PlatformStore
 from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -115,15 +117,31 @@ def latest_occurrence(timer: TimerRow, now: datetime) -> datetime | None:
     return None
 
 
-def fire_timer(store: TimerStore, timer: TimerRow, now: datetime) -> bool:
+def fire_timer(
+    store: TimerStore, timer: TimerRow, now: datetime, *, route: Route | None = None
+) -> bool:
     """Insert first, then advance. No await between writes; one connection/event-loop owner."""
     now = as_utc(now)
-    if timer.conversation_id != DEFAULT_CONVERSATION:
+    if route is None and timer.conversation_id != DEFAULT_CONVERSATION:
         raise ValueError("Routed timers require a routed producer")
     current = store.get_timer(timer.id)
     if current is None or current.status != "pending" or _anchor(current) > now:
         return False
     timer = current  # Do not act on a stale cancelled/fired/advanced snapshot.
+    if route is None and timer.conversation_id != DEFAULT_CONVERSATION:
+        raise ValueError("Routed timers require a routed producer")
+    insert_event = store.insert_event
+    if route is not None:
+        if not isinstance(store, PlatformStore):
+            raise ValueError("Routed timers require the platform owner")
+        store.check_route(route)
+        if (timer.origin_instance, timer.conversation_id, timer.route_id) != (
+            route.instance_id,
+            route.conversation_id,
+            route.route_id,
+        ):
+            raise ValueError("Timer route mismatch")
+        insert_event = partial(store.insert_event, route=route)
     occurrence = latest_occurrence(timer, now)
     queued = False
     if occurrence is not None:
@@ -142,7 +160,7 @@ def fire_timer(store: TimerStore, timer: TimerRow, now: datetime) -> bool:
                 else ":" + occurrence.astimezone(parse_zone(timer.zone)).date().isoformat()
             )
             queued = (
-                store.insert_event(
+                insert_event(
                     "timer",
                     f"timer:{timer.id}{suffix}",
                     timer.session_mode,
@@ -193,6 +211,7 @@ class TimerLoop:
         wait_fn: WaitFn = wait_any,
         check_seconds: float = CHECK_SECONDS,
         can_queue: Callable[[], bool] | None = None,
+        routed: bool = False,
     ) -> None:
         if (
             isinstance(check_seconds, bool)
@@ -200,6 +219,9 @@ class TimerLoop:
             or check_seconds <= 0
         ):
             raise ValueError("Invalid timer check interval")
+        if routed and not isinstance(store, PlatformStore):
+            raise ValueError("Routed timers require the platform owner")
+        self._routed = store if routed and isinstance(store, PlatformStore) else None
         self._store = store
         self._on_event_queued = on_event_queued
         self._now = now_fn
@@ -223,11 +245,21 @@ class TimerLoop:
             now = as_utc(self._now())
             queued = 0
             self.blocked = False
-            for timer in self._store.due_timers(iso_utc(now)):
+            due = (
+                self._routed.due_routed_timers(iso_utc(now))
+                if self._routed is not None
+                else self._store.due_timers(iso_utc(now))
+            )
+            for timer in due:
                 if self._can_queue is not None and not self._can_queue():
                     self.blocked = True
                     break
-                queued += fire_timer(self._store, timer, now)
+                queued += fire_timer(
+                    self._store,
+                    timer,
+                    now,
+                    route=self._routed.route(timer.route_id) if self._routed is not None else None,
+                )
             return queued
         except Exception as error:
             self._fail(error)
@@ -236,7 +268,11 @@ class TimerLoop:
         try:
             if self.blocked:
                 return self._check_seconds
-            due = self._store.next_timer_due()
+            due = (
+                self._routed.next_routed_timer_due()
+                if self._routed is not None
+                else self._store.next_timer_due()
+            )
             if due is None:
                 return self._check_seconds
             return max(

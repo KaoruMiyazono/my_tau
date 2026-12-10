@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
-from tau_personal.alwayson.models import EventRow, SessionMode, Source
+from tau_personal.alwayson.models import EventRow, Route, SessionMode, Source
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.alwayson_environment import run_environment
 from tau_personal.runtime.diagnostics import (
@@ -27,6 +27,7 @@ from tau_personal.runtime.turn_prompts import MAX_TURN_CHARS, is_silent, render_
 
 JobOperation = Operation | QueryOperation
 EventFactory = Callable[[SessionMode, str | None], Awaitable[CodingSessionHost]]
+RoutedFactory = Callable[[Route, SessionMode, str | None], Awaitable[CodingSessionHost]]
 _AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
 _QUERY_OPERATIONS = frozenset({"watch", "health", "waiting", "memory"})
 
@@ -49,6 +50,7 @@ class Worker:
         resume_factory: Callable[[str], Awaitable[CodingSessionHost]] | None = None,
         query: Callable[[QueryOperation, str], Awaitable[RunResult]] | None = None,
         event_factory: EventFactory | None = None,
+        routed_factory: RoutedFactory | None = None,
         now_fn: Callable[[], datetime] = utc_now,
         wait_fn: WaitFn = wait_any,
         batch_wait: float = 3.0,
@@ -61,14 +63,19 @@ class Worker:
             or timeout <= 0
         ):
             raise ValueError("Worker requires a positive finite timeout and bounded capacity")
-        if sum(value is not None for value in (factory, query, event_factory)) != 1:
+        if sum(value is not None for value in (factory, query, event_factory, routed_factory)) != 1:
             raise ValueError(
                 "Worker requires exactly one agent factory, event factory or query executor"
             )
         if type(batch_wait) not in {int, float} or not math.isfinite(batch_wait) or batch_wait < 0:
             raise ValueError("Invalid batch wait")
         self.store, self.factory = store, factory
-        self.query, self.resume_factory, self.event_factory = query, resume_factory, event_factory
+        self.routed_factory = routed_factory
+        self.active_route = store.default_route
+        self._cached: dict[str, tuple[CodingSessionHost | None, CodingSessionHost | None]] = {}
+        self._run_native_bound = False
+        self.query, self.resume_factory = query, resume_factory
+        self.event_factory = self._open_routed if routed_factory is not None else event_factory
         self.queue: asyncio.Queue[Job] = asyncio.Queue(maxsize=capacity)
         self.timeout = timeout
         self.host: CodingSessionHost | None = None
@@ -97,7 +104,9 @@ class Worker:
             raise RuntimeError("Worker may only be started once")
         if self.event_factory is not None:
             try:
-                self.store.recover_events(iso_utc(self._now()))
+                self.store.recover_events(
+                    iso_utc(self._now()), routed=self.routed_factory is not None
+                )
             except Exception as error:
                 raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         self.runner = asyncio.create_task(
@@ -170,6 +179,40 @@ class Worker:
             )
         self.store.finish(mid, "succeeded", reply)
 
+    async def _open_routed(self, mode: SessionMode, native_id: str | None) -> CodingSessionHost:
+        assert self.routed_factory is not None
+        return await self.routed_factory(self.active_route, mode, native_id)
+
+    async def _select_route(self, route: Route) -> None:
+        if route == self.active_route:
+            return
+        self._cached[self.active_route.conversation_id] = (self.host, self.patrol_host)
+        self.host, self.patrol_host = self._cached.pop(route.conversation_id, (None, None))
+        self.active_route = route
+        # At most four conversations, each main + patrol; eviction happens only after settle.
+        while len(self._cached) >= 4:
+            key = next(iter(self._cached))
+            hosts = self._cached[key]
+            for host in hosts:
+                if host is not None:
+                    await host.aclose()
+            del self._cached[key]
+
+    def _queue(self, key: str, text: str) -> None:
+        if self.routed_factory is None:
+            self.store.queue(key, text)
+        else:
+            self.store.queue_routed(self.active_route, key, text)
+
+    def _bind_run(self) -> None:
+        host = self._selected_host()
+        if self._run_id is not None and not self._run_native_bound and host is not None:
+            native_id = host.session.session_id
+            if native_id is None:
+                raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
+            self.store.bind_run_session(self._run_id, native_id)
+            self._run_native_bound = True
+
     def _report(self, job: Job, progress: Progress) -> None:
         if self._event_source == "timer":
             return
@@ -178,7 +221,7 @@ class Worker:
             return
         key = f"run:{self._run_id}" if self._run_id is not None else str(job.message_id)
         try:
-            self.store.queue(
+            self._queue(
                 f"{key}:progress:{self._progress_count}",
                 f"请求 #{job.message_id}：" + progress.status_text(),
             )
@@ -195,6 +238,14 @@ class Worker:
         if native_id is None:
             raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
         try:
+            if self.routed_factory is not None:
+                other_mode: SessionMode = "main" if self.active_mode == "isolated" else "isolated"
+                if native_id == self.store.native_route(self.active_route, other_mode):
+                    raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
+                self.store.set_native_route(self.active_route, self.active_mode, native_id)
+                if self.active_route == self.store.default_route and self.active_mode == "main":
+                    self.store.remember_session(native_id)
+                return
             if self.event_factory is not None:
                 other = (
                     self.store.current_session
@@ -219,6 +270,8 @@ class Worker:
             return await self.query(cast(QueryOperation, job.kind), job.text)
         self._report(job, Progress(ProgressKind.STARTED))
         target = self.store.native_session(int(job.text)) if job.kind == "resume" else None
+        if job.kind == "resume" and self.active_route != self.store.default_route:
+            target = None  # no cross-channel legacy aliases
         if job.kind == "resume" and (
             target is None or self.event_factory is not None and target == self.store.patrol_session
         ):
@@ -237,7 +290,9 @@ class Worker:
             try:
                 if self.event_factory is not None:
                     selected = (
-                        target
+                        self.store.native_route(self.active_route, self.active_mode)
+                        if self.routed_factory is not None and target is None
+                        else target
                         if target is not None
                         else self.store.patrol_session
                         if self.active_mode == "isolated"
@@ -250,6 +305,8 @@ class Worker:
                         self.host = host
                     if selected is not None and host.session.session_id != selected:
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
+                    if self.routed_factory is not None and not host.settings.alwayson_enabled:
+                        raise SafeFailure(Diagnostic(Stage.STATE, Reason.CONDITION))
                 else:
                     assert self.factory is not None
                     host = (
@@ -268,6 +325,7 @@ class Worker:
                 raise
             self._remember_session()
         if direct:
+            self._bind_run()
             return RunResult(True, f"已恢复会话 #{job.text}；未重新运行历史模型/工具。")
         if job.kind == "compact":
             self._report(job, Progress(ProgressKind.COMPACTION))
@@ -284,6 +342,8 @@ class Worker:
                         rotated.diagnostic or Diagnostic(Stage.SESSION, Reason.CONDITION)
                     )
                 self._remember_session()
+            if job.kind not in {"new", "resume"}:
+                self._bind_run()
             result = await host.execute(
                 cast(Operation, job.kind),
                 target if target is not None else job.text,
@@ -295,6 +355,7 @@ class Worker:
         finally:
             # Cancellation may arrive after native adoption; keep only confirmed ownership.
             self._remember_session()
+            self._bind_run()
 
     async def _drain_active(self) -> None:
         task = self.active
@@ -463,7 +524,11 @@ class Worker:
     async def _run_events(self) -> None:
         while not self.closing and not self.stop_event.is_set():
             self.wake_event.clear()
-            first = self.store.claim_next_event()
+            first = (
+                self.store.claim_routed_event()
+                if self.routed_factory is not None
+                else self.store.claim_next_event()
+            )
             if first is None:
                 await self._wait(self.stop_event, self.wake_event, 30.0)
                 continue
@@ -481,6 +546,7 @@ class Worker:
                         events += self.store.claim_batchable_prompts(
                             first.session_mode,
                             remaining_chars=MAX_TURN_CHARS - len(str(first.payload["text"])),
+                            route=self.store.route(first.route_id) if self.routed_factory else None,
                         )
                 if self.closing or self.stop_event.is_set():
                     releasing = True
@@ -499,7 +565,10 @@ class Worker:
                     self.store.mark_events([event.id for event in events], "pending")
                 raise
             self._event_source, self.active_mode = first.source, first.session_mode
+            self._run_native_bound = False
             try:
+                if self.routed_factory is not None:
+                    await self._select_route(self.store.route(first.route_id))
                 try:
                     job = self._event_job(events)
                 except ValueError:
@@ -511,8 +580,8 @@ class Worker:
                         "事件格式无效；本次未调用模型。\n" + self.last_diagnostic.status_text(),
                     )
                     continue
-                if first.source == "telegram":
-                    self.store.queue(
+                if first.source in {"telegram", "web"}:
+                    self._queue(
                         f"run:{self._run_id}:ack",
                         "已接收，等待执行。"
                         + (
@@ -597,7 +666,15 @@ class Worker:
             if not self.runner.cancelled():
                 self.runner.exception()
         results = await asyncio.gather(
-            *(host.aclose() for host in (self.host, self.patrol_host) if host is not None),
+            *(
+                host.aclose()
+                for host in (
+                    self.host,
+                    self.patrol_host,
+                    *(item for hosts in self._cached.values() for item in hosts),
+                )
+                if host is not None
+            ),
             return_exceptions=True,
         )
         for result in results:

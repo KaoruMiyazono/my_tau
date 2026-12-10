@@ -1,4 +1,4 @@
-"""Small consumed ports, not a speculative Source/Sender service or authorization API."""
+"""Consumed async adapter ports and small storage views; no transport dependencies."""
 
 from __future__ import annotations
 
@@ -7,13 +7,52 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from tau_agent.types import JSONValue
-from tau_personal.alwayson.models import SessionMode, Source, TimerRow
+from tau_personal.alwayson.models import (
+    Delivery,
+    IngressReceipt,
+    PreparedSource,
+    SendOutcome,
+    SessionMode,
+    Source,
+    TimerRow,
+    VerifiedInbound,
+)
 
 
 class DeliveryEncoder(Protocol):
     """Pure bounded text splitting supplied by an adapter; never do I/O here."""
 
     def __call__(self, text: str) -> Sequence[str]: ...
+
+
+class Ingress(Protocol):
+    @property
+    def cursor(self) -> str: ...
+
+    async def accept(self, message: VerifiedInbound) -> IngressReceipt: ...
+
+    def advance(self, value: str) -> None: ...
+
+
+class AsyncSource(Protocol):
+    async def prepare(self) -> PreparedSource: ...
+
+    async def run(self, ingress: Ingress) -> None: ...
+
+    async def stop_receiving(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
+class Sender(Protocol):
+    instance_id: str
+
+    @property
+    def encode_delivery(self) -> DeliveryEncoder: ...
+
+    async def send(self, delivery: Delivery) -> SendOutcome: ...
+
+    async def aclose(self) -> None: ...
 
 
 class TimerStore(Protocol):

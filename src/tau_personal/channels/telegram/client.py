@@ -7,10 +7,11 @@ from typing import Any
 
 import httpx
 
+from tau_personal.alwayson.models import AdapterFailure
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage, status_reason
 
 
-class TelegramError(RuntimeError):
+class TelegramError(AdapterFailure):
     def __init__(
         self,
         *,

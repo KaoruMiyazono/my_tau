@@ -7,8 +7,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+from tau_personal.alwayson.models import Route
 from tau_personal.alwayson.ports import WaitingStore
 from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
+from tau_personal.alwayson.store import PlatformStore
 from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import SafeFailure, Stage, exception_diagnostic
 from tau_personal.runtime.session_preview import safe_preview
@@ -30,9 +32,13 @@ class WaitingItem:
     interval_minutes: int = 0
 
 
-def list_waiting(store: WaitingStore) -> list[WaitingItem]:
+def list_waiting(store: WaitingStore, *, route: Route | None = None) -> list[WaitingItem]:
     """Return at most 101 entries: 100 visible plus one truncation sentinel."""
     try:
+        if route is not None:
+            if not isinstance(store, PlatformStore):
+                raise ValueError("Routed waiting requires the platform owner")
+            store.check_route(route)
         items = [
             WaitingItem(
                 f"t{row[0]}",
@@ -47,7 +53,7 @@ def list_waiting(store: WaitingStore) -> list[WaitingItem]:
                 "SELECT id,due_at,note,repeat,zone,interval_minutes FROM timers "
                 "WHERE status='pending' AND conversation_id=? ORDER BY due_at,id LIMIT ?",
                 (
-                    DEFAULT_CONVERSATION,
+                    route.conversation_id if route else DEFAULT_CONVERSATION,
                     MAX_WAITING + 1,
                 ),
             )
@@ -62,8 +68,8 @@ def list_waiting(store: WaitingStore) -> list[WaitingItem]:
             "ORDER BY COALESCE(MIN(CASE WHEN status='pending' THEN not_before END),0),MIN(id) "
             "LIMIT ?",
             (
-                DEFAULT_INSTANCE,
-                DEFAULT_ROUTE,
+                route.instance_id if route else DEFAULT_INSTANCE,
+                route.route_id if route else DEFAULT_ROUTE,
                 MAX_WAITING + 1,
             ),
         )
@@ -92,6 +98,7 @@ def cancel_waiting(
     item_id: str,
     *,
     wake: Callable[[], None] | None = None,
+    route: Route | None = None,
 ) -> str:
     if not isinstance(item_id, str) or not re.fullmatch(r"[tmr][1-9][0-9]{0,18}", item_id):
         return "待办编号无效，请使用 t3 或 m12 这样的编号。"
@@ -102,7 +109,13 @@ def cancel_waiting(
         return "V1 尚不支持审批待办。"
     try:
         timer = store.get_timer(number) if prefix == "t" else None
-        if not store.cancel_waiting_item(prefix, number):
+        if route is not None:
+            if not isinstance(store, PlatformStore):
+                raise ValueError("Routed waiting requires the platform owner")
+            cancelled = store.cancel_waiting_item(prefix, number, route=route)
+        else:
+            cancelled = store.cancel_waiting_item(prefix, number)
+        if not cancelled:
             return "未取消：编号不存在、已处理，或消息已有发送/投递未知的分段。"
         if prefix == "t" and wake is not None:
             wake()
