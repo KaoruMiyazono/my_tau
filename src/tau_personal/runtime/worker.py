@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
-from tau_personal.channels.telegram.alwayson_store import EventRow, SessionMode, Source
-from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.alwayson.models import EventRow, SessionMode, Source
+from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.alwayson_environment import run_environment
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -41,7 +41,7 @@ class Job:
 class Worker:
     def __init__(
         self,
-        store: ChannelStore,
+        store: PlatformStore,
         factory: Callable[[], Awaitable[CodingSessionHost]] | None,
         *,
         capacity: int = 8,

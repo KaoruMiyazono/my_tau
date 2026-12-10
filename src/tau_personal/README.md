@@ -23,7 +23,8 @@ src/tau_personal/
   __init__.py / __main__.py  # SDK 导出与稳定模块入口
   application/              # CLI、显式配置、启动资源
   runtime/                  # native host、单 owner Worker、采集子进程/服务监督
-  channels/telegram/        # 授权、HTTP、SQLite 渠道投递
+  alwayson/                 # 中立平台状态 owner、DTO、纯校验与小型 Protocol（仍为 V1 schema）
+  channels/telegram/        # 授权、HTTP、分段/诊断与平台库兼容入口
   memory/                   # 通道无关 SQLite 记忆服务（分片接入中）
   examples/                 # 公开配置示例
   extensions/               # 原生 ExtensionAPI 装配的只读腕表领域工具
@@ -165,7 +166,9 @@ PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_a
 
 **Step 1–5 已完成离线实现与验收**：状态层、定时计算/waiting、事件 Worker/双 Host、原生定时工具和 Telegram 应用装配。默认关闭主动模式，没有默认巡检或简报任务；本轮未修改真实配置或启动服务。
 
-后续硬审批/多通道方案 [039](dev-notes/039-approvals-and-multichannel-proposal-pending-review.md) 已获批准，**P0 原生可行性验证离线通过**，见 [040](dev-notes/040-approvals-native-feasibility.md)。新增 17 项测试验证最终参数/call ID、公开取消与批次边界、Worker 释放和无模型 CustomEntry 持久回灌；仅测试原型，尚未交付产品审批/新开关/r 待办或多通道服务。D7 已确认默认不自动调用模型解释；默认配置和现有业务代码均未改变。
+后续硬审批/多通道方案 [039](dev-notes/039-approvals-and-multichannel-proposal-pending-review.md) 已获批准。**P0 原生可行性验证离线通过**，见 [040](dev-notes/040-approvals-native-feasibility.md)：17 项测试覆盖最终参数/call ID、公开取消与批次边界、Worker 释放和无模型 CustomEntry 持久回灌。
+
+**P1 中立状态边界已完成**，见 [041](dev-notes/041-alwayson-neutral-boundaries.md)：`alwayson/PlatformStore` 是唯一连接 owner，旧 `ChannelStore` 以同一实例继承并注入原 Telegram 分段/诊断；DTO/校验保持兼容 re-export。Timers/Waiting 使用小型 Protocol，共享 runtime 不再 import Telegram 状态层。新增 19 项回归，schema/记录/默认行为不变。仍是 V1 来源枚举、旧 binding/游标/主巡检指针，不是已交付多通道路由/Service；审批开关、规则、r 待办仍未实现。D7 默认不自动调用模型解释，不读取或修改真实配置。
 
 `ChannelStore` 增加 `events` / `timers` / `runs` 表与事务接口，兼容旧库，仍由原来的单连接拥有数据库。事件正文只是待处理暂存，终态逻辑清空；这不是磁盘安全擦除或零留存承诺。已开始执行的事件重启不重跑；合批领取不跨命令。状态契约见 [028](dev-notes/028-alwayson-state-foundation.md)。
 

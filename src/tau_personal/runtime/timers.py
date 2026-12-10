@@ -9,8 +9,9 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import NoReturn
 
-from tau_personal.channels.telegram.alwayson_store import TimerRow, utc_stamp
-from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.alwayson.models import TimerRow
+from tau_personal.alwayson.ports import TimerStore
+from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -113,7 +114,7 @@ def latest_occurrence(timer: TimerRow, now: datetime) -> datetime | None:
     return None
 
 
-def fire_timer(store: ChannelStore, timer: TimerRow, now: datetime) -> bool:
+def fire_timer(store: TimerStore, timer: TimerRow, now: datetime) -> bool:
     """Insert first, then advance. No await between writes; one connection/event-loop owner."""
     now = as_utc(now)
     current = store.get_timer(timer.id)
@@ -182,7 +183,7 @@ class TimerLoop:
 
     def __init__(
         self,
-        store: ChannelStore,
+        store: TimerStore,
         *,
         on_event_queued: Callable[[], None],
         now_fn: Callable[[], datetime] = utc_now,

@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
-from tau_personal.channels.telegram.alwayson_store import EventRow, utc_stamp
+from tau_personal.alwayson.models import EventRow
+from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.timers import as_utc, iso_utc
 from tau_personal.runtime.timezones import parse_zone
 

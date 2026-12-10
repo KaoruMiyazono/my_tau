@@ -3,25 +3,11 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
-from datetime import timedelta, timezone, tzinfo
+from datetime import tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-
-def parse_zone(value: str) -> tzinfo:
-    if not isinstance(value, str) or not value:
-        raise ValueError("Invalid zone")
-    if re.fullmatch(r"[+-][0-9]{2}:[0-9]{2}", value):
-        hours, minutes = map(int, value[1:].split(":"))
-        if hours > 23 or minutes > 59:
-            raise ValueError("Invalid zone")
-        return timezone(timedelta(hours=hours, minutes=minutes) * (1 if value[0] == "+" else -1))
-    try:
-        return ZoneInfo(value)
-    except (ValueError, ZoneInfoNotFoundError):
-        raise ValueError("Invalid zone") from None
+from tau_personal.alwayson.validation import parse_zone as parse_zone
 
 
 def zone_of(

@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from tau_personal.channels.telegram.alwayson_store import utc_stamp
-from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.alwayson.ports import WaitingStore
+from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import SafeFailure, Stage, exception_diagnostic
 from tau_personal.runtime.session_preview import safe_preview
 from tau_personal.runtime.timezones import zone_of
@@ -29,7 +29,7 @@ class WaitingItem:
     interval_minutes: int = 0
 
 
-def list_waiting(store: ChannelStore) -> list[WaitingItem]:
+def list_waiting(store: WaitingStore) -> list[WaitingItem]:
     """Return at most 101 entries: 100 visible plus one truncation sentinel."""
     try:
         items = [
@@ -79,7 +79,7 @@ def list_waiting(store: ChannelStore) -> list[WaitingItem]:
 
 
 def cancel_waiting(
-    store: ChannelStore,
+    store: WaitingStore,
     item_id: str,
     *,
     wake: Callable[[], None] | None = None,

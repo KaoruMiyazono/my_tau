@@ -8,7 +8,7 @@
 
 用户随后已批准整体方案及 D1–D12，授权按 P0→P7 离线推进、每片独立测试与本地提交。D7 明确为**默认不自动请求模型解释**：执行本身零模型，结果 event + 原生 CustomEntry 持久化后固定本地通知，解释仅后续主动提问或未来显式选项。其余决策按本文推荐。仍不改真实配置、不请求真实模型、不操作服务、不推送。
 
-下述模块/API/表/配置仍是**待逐片实现的目标**，不是批准后就自动交付的能力；P0 验证及其严格局限见 [040](040-approvals-native-feasibility.md)。文件名保留 pending-review 作为原审核记录的稳定链接。
+下述模块/API/表/配置是**逐片实现的目标**，不是批准后就自动交付的能力。P0 原生验证及局限见 [040](040-approvals-native-feasibility.md)；P1 中立状态/DTO/Protocol 与兼容入口见 [041](041-alwayson-neutral-boundaries.md)，未改变 V1 schema/默认语义。P2–P7 尚未交付。文件名保留 pending-review 作为原审核记录的稳定链接。
 
 关键推荐：
 

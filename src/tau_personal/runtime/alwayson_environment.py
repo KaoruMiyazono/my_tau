@@ -11,14 +11,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from tau_personal.channels.telegram.store import ChannelStore
+from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
 from tau_personal.runtime.timers import utc_now
 
 
 @dataclass(slots=True)
 class AlwaysOnBinding:
-    store: ChannelStore = field(repr=False)
+    store: PlatformStore = field(repr=False)
     wake: Callable[[], None] = field(repr=False)
     now: Callable[[], datetime] = field(default=utc_now, repr=False)
     zone: str | None = None
@@ -28,7 +28,7 @@ class AlwaysOnBinding:
 
 @dataclass(slots=True)
 class RunLease:
-    store: ChannelStore = field(repr=False)
+    store: PlatformStore = field(repr=False)
     run_id: int
     task: asyncio.Task[Any] | None = field(default_factory=asyncio.current_task, repr=False)
     active: bool = True
@@ -52,7 +52,7 @@ def binding_environment(binding: AlwaysOnBinding | None) -> Iterator[None]:
 
 
 @contextmanager
-def run_environment(store: ChannelStore, run_id: int | None) -> Iterator[None]:
+def run_environment(store: PlatformStore, run_id: int | None) -> Iterator[None]:
     lease = RunLease(store, run_id) if run_id is not None else None
     token = _RUN.set(lease)
     try:

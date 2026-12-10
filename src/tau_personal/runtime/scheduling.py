@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from typing import cast
 from zoneinfo import ZoneInfo
 
-from tau_personal.channels.telegram.alwayson_store import EventRow, Repeat, SessionMode, TimerRow
+from tau_personal.alwayson.models import EventRow, Repeat, SessionMode, TimerRow
 from tau_personal.runtime.timers import as_utc, iso_utc, next_occurrence
 from tau_personal.runtime.timezones import zone_of
 from tau_personal.runtime.turn_prompts import render_turn_input
