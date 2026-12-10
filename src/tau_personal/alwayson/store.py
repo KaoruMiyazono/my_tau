@@ -1,9 +1,8 @@
-"""Sole platform DB owner with explicit delivery encoding; Native owns Agent history."""
+"""Sole platform connection owner; legacy entry points are default-route only."""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,46 +10,42 @@ from pathlib import Path
 from typing import Literal
 
 from tau_personal.alwayson.events import AlwaysOnStore
-from tau_personal.alwayson.models import BindingMismatch, Delivery, LegacyBinding
+from tau_personal.alwayson.models import BindingMismatch, Delivery, LegacyBinding, ServiceScope
 from tau_personal.alwayson.ports import DeliveryEncoder
+from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
 
 
 class PlatformStore(AlwaysOnStore):
-    """One process/connection owner; SQLite transactions precede external effects."""
-
     def __init__(
-        self, path: Path, *, binding: LegacyBinding, encode_delivery: DeliveryEncoder
+        self,
+        path: Path,
+        *,
+        binding: LegacyBinding,
+        encode_delivery: DeliveryEncoder,
+        scope: ServiceScope | None = None,
+        adopt_legacy_scope: bool = False,
     ) -> None:
-        self._encode_delivery = encode_delivery
+        if (
+            type(adopt_legacy_scope) is not bool
+            or scope is not None
+            and not isinstance(scope, ServiceScope)
+        ):
+            raise ValueError("Invalid explicit service scope")
+        self._legacy_binding, self._requested_scope = binding, scope
+        self._adopt_legacy_scope = adopt_legacy_scope
+        self._encoders = {DEFAULT_INSTANCE: encode_delivery}
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(path, isolation_level=None)
         try:
-            self.db.executescript("""
-                PRAGMA synchronous=FULL;
-                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS requests(
-                    id INTEGER PRIMARY KEY,digest TEXT NOT NULL,
-                    kind TEXT NOT NULL,status TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS session_numbers(
-                    number INTEGER PRIMARY KEY AUTOINCREMENT,
-                    native_id TEXT NOT NULL UNIQUE);
-                CREATE TABLE IF NOT EXISTS outbox(
-                    id INTEGER PRIMARY KEY,group_key TEXT NOT NULL,part INTEGER NOT NULL,
-                    text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',
-                    attempts INTEGER NOT NULL DEFAULT 0,not_before REAL NOT NULL DEFAULT 0,
-                    UNIQUE(group_key,part));
-            """)
-            encoded = json.dumps([1, *binding], separators=(",", ":"))
-            row = self.db.execute("SELECT value FROM meta WHERE key='binding'").fetchone()
-            if row is not None and row[0] != encoded:
-                raise self._binding_failure()
-            if row is None:
-                self.db.execute("INSERT INTO meta VALUES('binding',?)", (encoded,))
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA foreign_keys=ON")
             self._initialize_alwayson()
-        except BaseException:
+        except BaseException as error:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             self.db.close()
+            if isinstance(error, BindingMismatch):
+                raise self._binding_failure() from None
             raise
 
     def _binding_failure(self) -> Exception:
@@ -77,32 +72,42 @@ class PlatformStore(AlwaysOnStore):
 
     @property
     def offset(self) -> int:
-        row = self.db.execute("SELECT value FROM meta WHERE key='offset'").fetchone()
-        return 0 if row is None else int(row[0])
+        return int(self.cursor(DEFAULT_INSTANCE)[0])
 
     def advance(self, update_id: int) -> None:
-        offset = max(self.offset, update_id + 1)
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES('offset',?)", (str(offset),))
+        with self._write():
+            offset = max(self.offset, update_id + 1)
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('offset',?)", (str(offset),))
+            self.db.execute(
+                "UPDATE source_cursors SET value=?,version=version+1 WHERE instance_id=?",
+                (str(offset), DEFAULT_INSTANCE),
+            )
 
     def claim(
         self, message_id: int, kind: str, text: str
     ) -> Literal["new", "duplicate", "conflict"]:
         digest = hashlib.sha256((kind + "\0" + text).encode()).hexdigest()
-        row = self.db.execute("SELECT digest FROM requests WHERE id=?", (message_id,)).fetchone()
-        if row:
-            return "duplicate" if row[0] == digest else "conflict"
-        if self.db.execute(
-            "SELECT 1 FROM events WHERE source='telegram' AND external_id=?",
-            (f"telegram:{message_id}",),
-        ).fetchone():
-            return "duplicate"
-        self.db.execute("INSERT INTO requests VALUES(?,?,?,'accepted')", (message_id, digest, kind))
-        return "new"
+        with self._write():
+            row = self.db.execute(
+                "SELECT digest FROM ingress_receipts WHERE instance_id=? AND external_id=?",
+                (DEFAULT_INSTANCE, str(message_id)),
+            ).fetchone()
+            if row:
+                return "duplicate" if row[0] is None or row[0] == digest else "conflict"
+            if self.db.execute(
+                "SELECT 1 FROM events WHERE source='telegram' "
+                "AND origin_instance=? AND external_id=?",
+                (DEFAULT_INSTANCE, f"telegram:{message_id}"),
+            ).fetchone():
+                return "duplicate"
+            self.db.execute(
+                "INSERT INTO requests VALUES(?,?,?,'accepted')", (message_id, digest, kind)
+            )
+            return "new"
 
     def admit_event(
         self, message_id: int, kind: str, text: str, received_at: str, *, capacity: int = 8
     ) -> bool:
-        """One transaction reserves global message dedup and either an event or rejection."""
         if (
             kind not in {"prompt", "new", "compact", "resume"}
             or type(capacity) is not int
@@ -133,62 +138,70 @@ class PlatformStore(AlwaysOnStore):
                 for sql, values in self._delivery_statements(f"{message_id}:final", rejection):
                     self.db.execute(sql, values)
                 return False
-            # This row is a digest-only ledger, NOT a second execution owner.
             self.db.execute("UPDATE requests SET status='event' WHERE id=?", (message_id,))
             ident = self.insert_event(
                 "telegram", f"telegram:{message_id}", "main", kind, {"text": text}, received_at
             )
             if ident is None:
                 raise self._storage_failure()
+            self.db.execute(
+                "UPDATE ingress_receipts SET event_id=? "
+                "WHERE instance_id=? AND legacy_message_id=?",
+                (ident, DEFAULT_INSTANCE, message_id),
+            )
             return True
 
+    def legacy_session_visible(self, native_id: str) -> bool:
+        row = self.db.execute(
+            "SELECT conversation_id FROM native_sessions WHERE native_id=?", (native_id,)
+        ).fetchone()
+        return row is None or row[0] == DEFAULT_CONVERSATION
+
     def session_numbers(self, native_ids: list[str]) -> dict[str, int]:
-        self._transaction(
-            [
-                (
-                    "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
-                    "(SELECT 1 FROM session_numbers WHERE native_id=?)",
-                    (native_id, native_id),
+        statements: list[tuple[str, tuple[object, ...]]] = []
+        for native_id in native_ids:
+            if self.legacy_session_visible(native_id):
+                statements.extend(
+                    [
+                        (
+                            "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
+                            "(SELECT 1 FROM session_numbers WHERE native_id=?)",
+                            (native_id, native_id),
+                        ),
+                        (
+                            "INSERT OR IGNORE INTO native_sessions VALUES(?,?)",
+                            (native_id, DEFAULT_CONVERSATION),
+                        ),
+                    ]
                 )
-                for native_id in native_ids
-            ]
-        )
+        self._transaction(statements)
         return {
             str(native_id): int(number)
             for native_id, number in self.db.execute("SELECT native_id,number FROM session_numbers")
+            if self.legacy_session_visible(str(native_id))
         }
 
     def native_session(self, number: int) -> str | None:
         row = self.db.execute(
             "SELECT native_id FROM session_numbers WHERE number=?", (number,)
         ).fetchone()
-        return str(row[0]) if row else None
+        return str(row[0]) if row and self.legacy_session_visible(str(row[0])) else None
 
     @property
     def current_session(self) -> str | None:
-        row = self.db.execute("SELECT value FROM meta WHERE key='current_session'").fetchone()
-        return str(row[0]) if row else None
+        return self.native_route(self.default_route, "main")
 
     def remember_session(self, native_id: str) -> None:
-        self._transaction(
-            [
-                (
-                    "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
-                    "(SELECT 1 FROM session_numbers WHERE native_id=?)",
-                    (native_id, native_id),
-                ),
-                ("INSERT OR REPLACE INTO meta VALUES('current_session',?)", (native_id,)),
-            ]
-        )
+        with self._write():
+            self.db.execute(
+                "INSERT INTO session_numbers(native_id) SELECT ? WHERE NOT EXISTS "
+                "(SELECT 1 FROM session_numbers WHERE native_id=?)",
+                (native_id, native_id),
+            )
+            self.set_native_route(self.default_route, "main", native_id)
 
     def queue(self, key: str, text: str) -> None:
         self._transaction(self._delivery_statements(key, text))
-
-    def _delivery_statements(self, key: str, text: str) -> list[tuple[str, tuple[object, ...]]]:
-        return [
-            ("INSERT OR IGNORE INTO outbox(group_key,part,text) VALUES(?,?,?)", (key, i, part))
-            for i, part in enumerate(self._encode_delivery(text))
-        ]
 
     def started(self, message_id: int) -> None:
         result = self.db.execute(
@@ -205,9 +218,9 @@ class PlatformStore(AlwaysOnStore):
             [
                 ("UPDATE requests SET status=? WHERE id=?", (status, message_id)),
                 (
-                    "UPDATE outbox SET status='obsolete' "
-                    "WHERE group_key GLOB ? AND status='pending'",
-                    (f"{message_id}:progress:*",),
+                    "UPDATE outbox SET status='obsolete' WHERE channel_instance=? "
+                    "AND group_key GLOB ? AND status='pending'",
+                    (DEFAULT_INSTANCE, f"{message_id}:progress:*"),
                 ),
                 *self._delivery_statements(f"{message_id}:final", reply),
             ]
@@ -219,20 +232,25 @@ class PlatformStore(AlwaysOnStore):
         ).fetchall()
         statements: list[tuple[str, tuple[object, ...]]] = [
             (
-                "UPDATE outbox SET status='obsolete' "
-                "WHERE status='pending' AND group_key GLOB '*:progress:*'",
-                (),
+                "UPDATE outbox SET status='obsolete' WHERE status='pending' "
+                "AND group_key GLOB '*:progress:*' AND channel_instance=?",
+                (DEFAULT_INSTANCE,),
             ),
             ("UPDATE outbox SET status='uncertain' WHERE status='sending'", ()),
             (
-                "UPDATE outbox SET status='failed' WHERE status='pending' AND group_key IN "
-                "(SELECT group_key FROM outbox WHERE status='uncertain')",
+                """UPDATE outbox SET status='failed' WHERE status='pending' AND EXISTS(
+              SELECT 1 FROM outbox u WHERE u.channel_instance=outbox.channel_instance
+              AND u.group_key=outbox.group_key AND u.status='uncertain')""",
                 (),
             ),
         ]
         for mid, status, kind in unfinished:
-            recovered = "not_run" if status == "accepted" else "interrupted"
-            statements.append(("UPDATE requests SET status=? WHERE id=?", (recovered, mid)))
+            statements.append(
+                (
+                    "UPDATE requests SET status=? WHERE id=?",
+                    ("not_run" if status == "accepted" else "interrupted", mid),
+                )
+            )
             statements.extend(
                 self._delivery_statements(
                     f"{mid}:final",
@@ -251,45 +269,52 @@ class PlatformStore(AlwaysOnStore):
         self._transaction(statements)
 
     def take(self, now: float) -> Delivery | None:
-        row = self.db.execute(
-            """SELECT id,group_key,text,attempts FROM outbox AS candidate
-            WHERE status='pending' AND not_before<=? AND NOT EXISTS(
-                SELECT 1 FROM outbox AS prior WHERE prior.group_key=candidate.group_key
-                AND prior.part<candidate.part AND prior.status!='sent') ORDER BY id LIMIT 1""",
-            (now,),
-        ).fetchone()
-        if row is None:
-            return None
-        self.db.execute(
-            "UPDATE outbox SET status='sending',attempts=attempts+1 WHERE id=?", (row[0],)
-        )
-        return Delivery(int(row[0]), str(row[1]), str(row[2]), int(row[3]) + 1)
+        return self.take_routed(DEFAULT_INSTANCE, now, route_id=DEFAULT_ROUTE)
+
+    def _check_delivery(self, delivery: Delivery) -> None:
+        if delivery.scope_id != self.default_route.scope_id:
+            raise self._binding_failure()
+        if delivery.route_id != DEFAULT_ROUTE or delivery.channel_instance != DEFAULT_INSTANCE:
+            self._explicit()
 
     def sent(self, delivery: Delivery) -> None:
+        self._check_delivery(delivery)
         self.db.execute(
-            "UPDATE outbox SET status='sent' WHERE id=? AND status='sending'", (delivery.id,)
+            "UPDATE outbox SET status='sent' WHERE id=? AND status='sending' "
+            "AND channel_instance=? AND route_id=?",
+            (delivery.id, delivery.channel_instance, delivery.route_id),
         )
 
     def failed(self, delivery: Delivery, *, uncertain: bool) -> None:
+        self._check_delivery(delivery)
         self._transaction(
             [
                 (
-                    "UPDATE outbox SET status=? WHERE id=?",
-                    ("uncertain" if uncertain else "failed", delivery.id),
+                    "UPDATE outbox SET status=? WHERE id=? AND channel_instance=? AND route_id=?",
+                    (
+                        "uncertain" if uncertain else "failed",
+                        delivery.id,
+                        delivery.channel_instance,
+                        delivery.route_id,
+                    ),
                 ),
                 (
-                    "UPDATE outbox SET status='failed' WHERE group_key=? AND status='pending'",
-                    (delivery.group,),
+                    "UPDATE outbox SET status='failed' WHERE channel_instance=? "
+                    "AND group_key=? AND status='pending'",
+                    (delivery.channel_instance, delivery.group),
                 ),
             ]
         )
 
     def retry(self, delivery: Delivery, due: float) -> None:
+        self._check_delivery(delivery)
         if delivery.attempts >= 3:
             self.failed(delivery, uncertain=False)
         else:
             self.db.execute(
-                "UPDATE outbox SET status='pending',not_before=? WHERE id=?", (due, delivery.id)
+                "UPDATE outbox SET status='pending',not_before=? WHERE id=? "
+                "AND channel_instance=? AND route_id=?",
+                (due, delivery.id, delivery.channel_instance, delivery.route_id),
             )
 
     def counts(self) -> tuple[int, int]:

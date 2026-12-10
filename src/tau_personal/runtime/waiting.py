@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from tau_personal.alwayson.ports import WaitingStore
+from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
 from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import SafeFailure, Stage, exception_diagnostic
 from tau_personal.runtime.session_preview import safe_preview
@@ -44,8 +45,11 @@ def list_waiting(store: WaitingStore) -> list[WaitingItem]:
             )
             for row in store.db.execute(
                 "SELECT id,due_at,note,repeat,zone,interval_minutes FROM timers "
-                "WHERE status='pending' ORDER BY due_at,id LIMIT ?",
-                (MAX_WAITING + 1,),
+                "WHERE status='pending' AND conversation_id=? ORDER BY due_at,id LIMIT ?",
+                (
+                    DEFAULT_CONVERSATION,
+                    MAX_WAITING + 1,
+                ),
             )
         ]
         # One stable ID per delivery group, including partially attempted groups.
@@ -53,10 +57,15 @@ def list_waiting(store: WaitingStore) -> list[WaitingItem]:
         rows = store.db.execute(
             "SELECT MIN(id),COUNT(*),GROUP_CONCAT(DISTINCT status),"
             "MIN(CASE WHEN status='pending' THEN not_before END) FROM outbox "
-            "GROUP BY group_key HAVING SUM(status IN ('pending','failed'))>0 "
+            "WHERE channel_instance=? AND route_id=? "
+            "GROUP BY channel_instance,group_key HAVING SUM(status IN ('pending','failed'))>0 "
             "ORDER BY COALESCE(MIN(CASE WHEN status='pending' THEN not_before END),0),MIN(id) "
             "LIMIT ?",
-            (MAX_WAITING + 1,),
+            (
+                DEFAULT_INSTANCE,
+                DEFAULT_ROUTE,
+                MAX_WAITING + 1,
+            ),
         )
         for ident, count, statuses_text, due in rows:
             statuses = set(str(statuses_text).split(","))

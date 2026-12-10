@@ -11,6 +11,7 @@ from typing import NoReturn
 
 from tau_personal.alwayson.models import TimerRow
 from tau_personal.alwayson.ports import TimerStore
+from tau_personal.alwayson.schema import DEFAULT_CONVERSATION
 from tau_personal.alwayson.validation import utc_stamp
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -117,6 +118,8 @@ def latest_occurrence(timer: TimerRow, now: datetime) -> datetime | None:
 def fire_timer(store: TimerStore, timer: TimerRow, now: datetime) -> bool:
     """Insert first, then advance. No await between writes; one connection/event-loop owner."""
     now = as_utc(now)
+    if timer.conversation_id != DEFAULT_CONVERSATION:
+        raise ValueError("Routed timers require a routed producer")
     current = store.get_timer(timer.id)
     if current is None or current.status != "pending" or _anchor(current) > now:
         return False

@@ -30,6 +30,7 @@ def list_sessions_text(
     numbers_for: Callable[[list[str]], Mapping[str, int]],
     page: int = 1,
     current_id: str | None = None,
+    visible: Callable[[str], bool] | None = None,
 ) -> str:
     if type(page) is not int or not 1 <= page <= 999999:
         return "用法：/session 或 /session 正整数页码；用 /resume 编号恢复。"
@@ -37,7 +38,11 @@ def list_sessions_text(
     rows = {record.id: (record, False) for record in manager.list_sessions(cwd=settings.cwd)}
     for record in manager.list_archived_sessions(cwd=settings.cwd):
         rows.setdefault(record.id, (record, True))
-    records = sorted(rows.values(), key=lambda row: _timestamp(row[0].updated_at), reverse=True)
+    records = sorted(
+        (row for key, row in rows.items() if visible is None or visible(key)),
+        key=lambda row: _timestamp(row[0].updated_at),
+        reverse=True,
+    )
     count = len(records)
     if not count:
         return "本 Bot 当前工作目录尚无已索引会话；未打开 Agent 或扫描对话文件。"

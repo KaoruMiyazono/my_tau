@@ -391,6 +391,7 @@ class Application:
                     reply = list_sessions_text(
                         self.settings,
                         numbers_for=self.store.session_numbers,
+                        visible=self.store.legacy_session_visible,
                         page=page,
                         current_id=current,
                     )

@@ -8,7 +8,7 @@
 
 用户随后已批准整体方案及 D1–D12，授权按 P0→P7 离线推进、每片独立测试与本地提交。D7 明确为**默认不自动请求模型解释**：执行本身零模型，结果 event + 原生 CustomEntry 持久化后固定本地通知，解释仅后续主动提问或未来显式选项。其余决策按本文推荐。仍不改真实配置、不请求真实模型、不操作服务、不推送。
 
-下述模块/API/表/配置是**逐片实现的目标**，不是批准后就自动交付的能力。P0 原生验证及局限见 [040](040-approvals-native-feasibility.md)；P1 中立状态/DTO/Protocol 与兼容入口见 [041](041-alwayson-neutral-boundaries.md)，未改变 V1 schema/默认语义。P2–P7 尚未交付。文件名保留 pending-review 作为原审核记录的稳定链接。
+下述模块/API/表/配置是**逐片实现的目标**，不是批准后就自动交付的能力。P0 原生验证及局限见 [040](040-approvals-native-feasibility.md)；P1 中立状态/DTO/Protocol 与兼容入口见 [041](041-alwayson-neutral-boundaries.md)，未改变 V1 schema/默认语义。P2 的 V2 迁移与存储路由边界见 [042](042-platform-v2-migration-and-routing.md)；其后不再沿用 P1 的 V1 schema，不代表 P3 多通道运行装配已经交付。P3–P7 尚未交付。文件名保留 pending-review 作为原审核记录的稳定链接。
 
 关键推荐：
 
@@ -145,7 +145,7 @@ Source 的 principal/capabilities 由受信 adapter 生成，不能信任 payloa
 | --- | --- |
 | service_scope / channel_bindings | 单库 scope 绑定；实例类型、可信 principal 映射/路由绑定与绑定版本；不存 transport 凭证；旧 meta.binding 保留作为兼容证据 |
 | conversations / reply_routes | scope/实例/peer 关联与不透明路由 ID；route 仅引用注册 Sender 可投递的受信目标，不是任意 URL |
-| native_routes | `(conversation_id,mode)` 主键，native_id、route revision；回填旧 current/patrol，保持原 session_numbers/序列；审批屏障统一由 V3 approval_slots 持有，不另复制一个可漂移的 blocked 状态 |
+| native_routes / native_sessions | `(conversation_id,mode)` 当前 native_id 指针；另保留 native_id→conversation 的历史归属，防轮换后跨通道 resume。回填旧 current/patrol/alias，保留原 session_numbers/序列；不读取原生历史来猜旧 run 会话，审批屏障仍由 V3 approval_slots 持有 |
 | source_cursors | instance_id 主键、opaque cursor/version；旧 offset 回填 default Telegram 并保留兼容读写 |
 | ingress_receipts | `(instance_id,external_id)` 主键、digest/digest_version、operation/status/关联 event；默认 TG 与 requests 兼容事务；非 Telegram 不写入整数 message_id PK |
 | events | 保留全部 id/时间/payload/status，增加 conversation_id/origin_instance/route_id/可选 parent_run_id；source CHECK 扩展 web/approval，唯一键改 `(source,origin_instance,external_id)` |

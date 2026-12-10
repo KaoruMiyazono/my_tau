@@ -44,8 +44,7 @@ from tau_personal.runtime.worker import Worker
 T0 = "2026-03-27T07:00:00.000000+00:00"
 T1 = "2026-03-27T08:00:00.000000+00:00"
 BINDING = (123, 7, 7, "synthetic-workspace")
-# Captured BEFORE extraction using the actual a42f049 ChannelStore in a disposable DB.
-V1_SCHEMA_SHA256 = "7f3942f10863aeb5dc2ffe5eddce8ae0000bab234f073f0e96f912f9dd6d92b1"
+# P1's V1 fingerprint is archived in 041; P2 intentionally upgrades the schema.
 
 
 def encode(text: str) -> tuple[str, ...]:
@@ -98,22 +97,23 @@ def test_legacy_public_imports_are_identical_and_adapter_is_the_same_owner() -> 
 
 
 @pytest.mark.parametrize("facade", [False, True])
-def test_original_schema_fingerprint_and_sqlite_policy_are_unchanged(
-    tmp_path: Path, facade: bool
-) -> None:
+def test_v2_schema_keeps_sqlite_policy_and_default_state(tmp_path: Path, facade: bool) -> None:
     state = (
         ChannelStore(tmp_path / "state.db", binding=BINDING)
         if facade
         else core(tmp_path / "state.db")
     )
     try:
-        assert schema(state) == V1_SCHEMA_SHA256
+        assert state.db.execute(
+            "SELECT value FROM meta WHERE key='platform_schema'"
+        ).fetchone() == ("2",)
         assert state.db.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert state.db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
         assert state.db.execute("PRAGMA user_version").fetchone()[0] == 0
-        assert state.db.execute("SELECT * FROM meta").fetchall() == [
-            ("binding", json.dumps([1, *BINDING], separators=(",", ":")))
-        ]
+        assert dict(state.db.execute("SELECT * FROM meta")) == {
+            "binding": json.dumps([1, *BINDING], separators=(",", ":")),
+            "platform_schema": "2",
+        }
         assert state.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
     finally:
         state.aclose()
@@ -232,11 +232,12 @@ def test_populated_database_reopens_between_adapter_and_core_without_mutation(
                 (status, f"state:{index}"),
             )
         before = snapshot(state)
+        schema_before = schema(state)
     finally:
         state.aclose()
     neutral = core(path)
     try:
-        assert snapshot(neutral) == before and schema(neutral) == V1_SCHEMA_SHA256
+        assert snapshot(neutral) == before and schema(neutral) == schema_before
         assert neutral.offset == 43 and neutral.current_session == "synthetic-main"
         assert neutral.patrol_session == "synthetic-patrol"
         assert neutral.native_session(1) == "synthetic-main"

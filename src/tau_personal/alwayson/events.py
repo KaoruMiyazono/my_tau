@@ -1,48 +1,31 @@
-"""V1 events/timers/runs on the sole PlatformStore connection, never an Agent journal."""
+"""V2 platform events/timers/runs; compatibility claims stay on the default route."""
 
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
-from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from typing import cast
 
 from tau_agent.types import JSONValue
-from tau_personal.alwayson.models import EventRow, Repeat, SessionMode, Source, TimerRow
+from tau_personal.alwayson.migrations import migrate
+from tau_personal.alwayson.models import (
+    EventRow,
+    LegacyBinding,
+    Repeat,
+    Route,
+    SessionMode,
+    Source,
+    TimerRow,
+)
+from tau_personal.alwayson.routing import RoutingStore
+from tau_personal.alwayson.schema import (
+    DEFAULT_CONVERSATION,
+    DEFAULT_INSTANCE,
+    EVENT_COLUMNS,
+    TIMER_COLUMNS,
+)
 from tau_personal.alwayson.validation import parse_zone, utc_stamp
-
-_SCHEMA = """
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS events(
- id INTEGER PRIMARY KEY AUTOINCREMENT, received_at TEXT NOT NULL,
- source TEXT NOT NULL CHECK(source IN ('telegram','timer')), external_id TEXT NOT NULL,
- session_mode TEXT NOT NULL DEFAULT 'main' CHECK(session_mode IN ('main','isolated')),
- kind TEXT NOT NULL, payload TEXT NOT NULL,
- status TEXT NOT NULL DEFAULT 'pending'
- CHECK(status IN ('pending','claimed','done','failed','cancelled')),
- UNIQUE(source,external_id));
-CREATE INDEX IF NOT EXISTS events_status ON events(status,id);
-CREATE TABLE IF NOT EXISTS timers(
- id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,due_at TEXT NOT NULL,
- session_mode TEXT NOT NULL DEFAULT 'main' CHECK(session_mode IN ('main','isolated')),
- note TEXT NOT NULL,idempotency_key TEXT NOT NULL UNIQUE,
- status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','fired','cancelled')),
- repeat TEXT NOT NULL DEFAULT '' CHECK(repeat IN ('','daily','weekdays','interval')),
- interval_minutes INTEGER NOT NULL DEFAULT 0,
- local_time TEXT NOT NULL DEFAULT '',zone TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS timers_due ON timers(status,due_at);
-CREATE TABLE IF NOT EXISTS runs(
- id INTEGER PRIMARY KEY AUTOINCREMENT,source TEXT NOT NULL CHECK(source IN ('telegram','timer')),
- session_mode TEXT NOT NULL DEFAULT 'main' CHECK(session_mode IN ('main','isolated')),
- started_at TEXT NOT NULL,ended_at TEXT NOT NULL DEFAULT '',
- status TEXT NOT NULL DEFAULT 'running',
- event_ids TEXT NOT NULL,pending_call TEXT NOT NULL DEFAULT '',
- pending_hash TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS runs_status ON runs(status,id);
-COMMIT;
-"""
 
 
 def _mode(mode: str) -> None:
@@ -79,6 +62,10 @@ def _event(row: tuple[object, ...]) -> EventRow:
         str(row[5]),
         json.loads(str(row[6])),
         str(row[7]),
+        str(row[8]),
+        str(row[9]),
+        str(row[10]),
+        int(cast(int, row[11])) if row[11] is not None else None,
     )
 
 
@@ -95,22 +82,25 @@ def _timer(row: tuple[object, ...]) -> TimerRow:
         int(cast(int, row[8])),
         str(row[9]),
         str(row[10]),
+        str(row[11]),
+        str(row[12]),
+        str(row[13]),
     )
 
 
-class AlwaysOnStore:
+class AlwaysOnStore(RoutingStore):
     """Method mixin only: PlatformStore owns connection, transactions and deliveries."""
 
-    db: sqlite3.Connection
-
-    def _atomic(self) -> AbstractContextManager[None]:
-        raise NotImplementedError
-
-    def _delivery_statements(self, key: str, text: str) -> list[tuple[str, tuple[object, ...]]]:
-        raise NotImplementedError
+    _legacy_binding: LegacyBinding
+    _adopt_legacy_scope: bool
 
     def _initialize_alwayson(self) -> None:
-        self.db.executescript(_SCHEMA)
+        migrate(
+            self.db,
+            self._legacy_binding,
+            self._requested_scope,
+            adopt_legacy_scope=self._adopt_legacy_scope,
+        )
 
     def event_backlog(self) -> int:
         return int(
@@ -119,7 +109,9 @@ class AlwaysOnStore:
 
     def get_event(self, event_id: int) -> EventRow | None:
         _positive(event_id)
-        row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        row = self.db.execute(
+            f"SELECT {EVENT_COLUMNS} FROM events WHERE id=?", (event_id,)
+        ).fetchone()
         return _event(row) if row else None
 
     def insert_event(
@@ -130,11 +122,15 @@ class AlwaysOnStore:
         kind: str,
         payload: dict[str, JSONValue],
         received_at: str,
+        *,
+        route: Route | None = None,
     ) -> int | None:
         utc_stamp(received_at)
+        selected = route or self.default_route
+        self.check_route(selected)
         _mode(session_mode)
         _text(external_id, 200)
-        if source not in {"telegram", "timer"} or kind not in {
+        if source not in {"telegram", "timer", "web"} or kind not in {
             "prompt",
             "new",
             "compact",
@@ -144,6 +140,12 @@ class AlwaysOnStore:
             raise ValueError("Invalid event source or kind")
         if (source == "timer") != (kind == "timer"):
             raise ValueError("Invalid event source/kind pairing")
+        if source != "timer":
+            kind_row = self.db.execute(
+                "SELECT kind FROM channel_bindings WHERE id=?", (selected.instance_id,)
+            ).fetchone()
+            if kind_row is None or kind_row[0] != source:
+                raise ValueError("Invalid source binding")
         if not isinstance(payload, dict):
             raise ValueError("Invalid event payload")
         try:
@@ -156,18 +158,94 @@ class AlwaysOnStore:
             raise ValueError("Event payload exceeds bound")
         result = self.db.execute(
             "INSERT OR IGNORE INTO events(received_at,source,external_id,session_mode,"
-            "kind,payload) VALUES(?,?,?,?,?,?)",
-            (received_at, source, external_id, session_mode, kind, encoded),
+            "kind,payload,origin_instance,conversation_id,route_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                received_at,
+                source,
+                external_id,
+                session_mode,
+                kind,
+                encoded,
+                selected.instance_id,
+                selected.conversation_id,
+                selected.route_id,
+            ),
         )
         return (
             int(result.lastrowid) if result.rowcount == 1 and result.lastrowid is not None else None
         )
 
-    def claim_next_event(self) -> EventRow | None:
-        """Claim is reversible only until start_run persists execution admission."""
-        with self._atomic():
+    def admit_routed_event(
+        self, route: Route, external_id: str, text: str, received_at: str, *, capacity: int = 8
+    ) -> int | None:
+        """Storage-only admission for ordinary prompts; adapter auth is not supplied here."""
+        self.check_route(route)
+        utc_stamp(received_at)
+        if not text.strip() or len(text) > 16000 or type(capacity) is not int or capacity < 1:
+            raise ValueError("Invalid routed input")
+        if route == self.default_route and re.fullmatch(r"[1-9][0-9]{0,18}", external_id):
+            if not self.admit_event(
+                int(external_id), "prompt", text, received_at, capacity=capacity
+            ):
+                return None
             row = self.db.execute(
-                "SELECT * FROM events WHERE status='pending' ORDER BY id LIMIT 1"
+                "SELECT id FROM events WHERE source='telegram' "
+                "AND origin_instance=? AND external_id=?",
+                (DEFAULT_INSTANCE, "telegram:" + external_id),
+            ).fetchone()
+            return int(row[0]) if row is not None else None
+        with self._write():
+            if self.claim_ingress(route, external_id, "prompt", text) != "new":
+                return None
+            if (
+                self.event_backlog() >= capacity
+                or self.db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE status IN ('pending','sending')"
+                ).fetchone()[0]
+                >= 32
+            ):
+                self.db.execute(
+                    "UPDATE ingress_receipts SET status='rejected' "
+                    "WHERE instance_id=? AND external_id=?",
+                    (route.instance_id, external_id),
+                )
+                return None
+            kind_row = self.db.execute(
+                "SELECT kind FROM channel_bindings WHERE id=?", (route.instance_id,)
+            ).fetchone()
+            assert kind_row is not None
+            ident = self.insert_event(
+                cast(Source, kind_row[0]),
+                external_id,
+                "main",
+                "prompt",
+                {"text": text},
+                received_at,
+                route=route,
+            )
+            if ident is None:
+                raise ValueError("Routed admission conflict")
+            self.db.execute(
+                "UPDATE ingress_receipts SET status='event',event_id=? "
+                "WHERE instance_id=? AND external_id=?",
+                (ident, route.instance_id, external_id),
+            )
+            return ident
+
+    def claim_next_event(self) -> EventRow | None:
+        return self._claim_event(legacy=True)
+
+    def claim_routed_event(self) -> EventRow | None:
+        self._explicit()
+        return self._claim_event(legacy=False)
+
+    def _claim_event(self, *, legacy: bool) -> EventRow | None:
+        with self._atomic():
+            where = " AND conversation_id=? AND source IN ('telegram','timer')" if legacy else ""
+            row = self.db.execute(
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending'{where} "
+                "ORDER BY id LIMIT 1",
+                (DEFAULT_CONVERSATION,) if legacy else (),
             ).fetchone()
             if row is None:
                 return None
@@ -184,6 +262,10 @@ class AlwaysOnStore:
                 event.kind,
                 event.payload,
                 "claimed",
+                event.origin_instance,
+                event.conversation_id,
+                event.route_id,
+                event.parent_run_id,
             )
 
     def claim_batchable_prompts(
@@ -199,7 +281,12 @@ class AlwaysOnStore:
             raise ValueError("Invalid remaining batch budget")
         with self._atomic():
             rows = self.db.execute(
-                "SELECT * FROM events WHERE status='pending' ORDER BY id LIMIT ?", (limit,)
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending' "
+                "AND conversation_id=? ORDER BY id LIMIT ?",
+                (
+                    DEFAULT_CONVERSATION,
+                    limit,
+                ),
             ).fetchall()
             result = []
             for row in rows:
@@ -225,6 +312,10 @@ class AlwaysOnStore:
                         event.kind,
                         event.payload,
                         "claimed",
+                        event.origin_instance,
+                        event.conversation_id,
+                        event.route_id,
+                        event.parent_run_id,
                     )
                 )
             return result
@@ -263,7 +354,7 @@ class AlwaysOnStore:
         utc_stamp(started_at)
         _mode(session_mode)
         _ids(event_ids)
-        if source not in {"telegram", "timer"}:
+        if source not in {"telegram", "timer", "web"}:
             raise ValueError("Invalid run source")
         with self._atomic():
             if self._running_events().intersection(event_ids):
@@ -279,12 +370,48 @@ class AlwaysOnStore:
                     raise ValueError("Run does not own claimed events")
                 if len(events) > 1 and not event.batchable:
                     raise ValueError("Only plain prompts may share a run")
+            first = events[0]
+            assert first is not None
+            route = self.route(first.route_id)
+            if any(
+                event is not None
+                and (event.origin_instance, event.conversation_id, event.route_id)
+                != (route.instance_id, route.conversation_id, route.route_id)
+                for event in events
+            ):
+                raise ValueError("Mixed run routes")
             cursor = self.db.execute(
-                "INSERT INTO runs(source,session_mode,started_at,event_ids) VALUES(?,?,?,?)",
-                (source, session_mode, started_at, json.dumps(event_ids, separators=(",", ":"))),
+                "INSERT INTO runs(source,session_mode,started_at,event_ids,origin_instance,"
+                "conversation_id,route_id,native_session_id) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source,
+                    session_mode,
+                    started_at,
+                    json.dumps(event_ids, separators=(",", ":")),
+                    route.instance_id,
+                    route.conversation_id,
+                    route.route_id,
+                    None,  # caller binds the public Native ID after actual prepare/adopt
+                ),
             )
             assert cursor.lastrowid is not None
             return int(cursor.lastrowid)
+
+    def bind_run_session(self, run_id: int, native_id: str) -> None:
+        """Bind once from an actual public Native owner; never infer from a moving pointer."""
+        _positive(run_id)
+        with self._write():
+            row = self.db.execute(
+                "SELECT conversation_id,native_session_id FROM runs "
+                "WHERE id=? AND status='running'",
+                (run_id,),
+            ).fetchone()
+            owner = self.db.execute(
+                "SELECT conversation_id FROM native_sessions WHERE native_id=?", (native_id,)
+            ).fetchone()
+            if row is None or owner != (row[0],) or row[1] not in (None, native_id):
+                raise ValueError("Native run binding is not owned")
+            self.db.execute("UPDATE runs SET native_session_id=? WHERE id=?", (native_id, run_id))
 
     def finish_run(
         self, run_id: int, status: str, ended_at: str, reply_text: str | None, silent: bool
@@ -300,7 +427,8 @@ class AlwaysOnStore:
             raise ValueError("Invalid run completion")
         with self._atomic():
             row = self.db.execute(
-                "SELECT source,started_at,event_ids FROM runs WHERE id=? AND status='running'",
+                "SELECT source,started_at,event_ids,origin_instance,conversation_id,route_id "
+                "FROM runs WHERE id=? AND status='running'",
                 (run_id,),
             ).fetchone()
             if row is None or ended_at < row[1]:
@@ -320,12 +448,19 @@ class AlwaysOnStore:
                     ("done" if status == "done" else "failed", event_id),
                 )
             self.db.execute(
-                "UPDATE outbox SET status='obsolete' WHERE group_key GLOB ? AND status='pending'",
-                (f"run:{run_id}:progress:*",),
+                "UPDATE outbox SET status='obsolete' WHERE channel_instance=? "
+                "AND group_key GLOB ? AND status='pending'",
+                (row[3], f"run:{run_id}:progress:*"),
             )
             if not silent and reply_text:
                 key = f"run:{run_id}:" + ("final" if status == "done" else "failed")
-                for sql, values in self._delivery_statements(key, reply_text):
+                selected = self.route(str(row[5]))
+                statements = (
+                    self._delivery_statements(key, reply_text)
+                    if selected == self.default_route
+                    else self._delivery_statements(key, reply_text, route=selected)
+                )
+                for sql, values in statements:
                     self.db.execute(sql, values)
 
     def recover_events(self, now_iso: str | None = None) -> int:
@@ -335,7 +470,10 @@ class AlwaysOnStore:
         )
         with self._atomic():
             running = self._running_events()
-            rows = self.db.execute("SELECT * FROM events WHERE status='claimed'").fetchall()
+            rows = self.db.execute(
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='claimed' AND conversation_id=?",
+                (DEFAULT_CONVERSATION,),
+            ).fetchall()
             for raw in rows:
                 event = _event(raw)
                 target = "failed"
@@ -368,27 +506,32 @@ class AlwaysOnStore:
                         ):
                             self.db.execute(sql, values)
             for run_id, started in self.db.execute(
-                "SELECT id,started_at FROM runs WHERE status='running'"
+                "SELECT id,started_at FROM runs WHERE status='running' AND conversation_id=?",
+                (DEFAULT_CONVERSATION,),
             ).fetchall():
                 self.db.execute(
                     "UPDATE runs SET status='failed',ended_at=? WHERE id=?",
                     (max(stamp, started), run_id),
                 )
                 self.db.execute(
-                    "UPDATE outbox SET status='obsolete' "
-                    "WHERE group_key GLOB ? AND status='pending'",
-                    (f"run:{run_id}:progress:*",),
+                    "UPDATE outbox SET status='obsolete' WHERE channel_instance=? "
+                    "AND route_id=? AND group_key GLOB ? AND status='pending'",
+                    (DEFAULT_INSTANCE, self.default_route.route_id, f"run:{run_id}:progress:*"),
                 )
             return len(rows)
 
     def get_timer(self, timer_id: int) -> TimerRow | None:
         _positive(timer_id)
-        row = self.db.execute("SELECT * FROM timers WHERE id=?", (timer_id,)).fetchone()
+        row = self.db.execute(
+            f"SELECT {TIMER_COLUMNS} FROM timers WHERE id=?", (timer_id,)
+        ).fetchone()
         return _timer(row) if row else None
 
     def timer_for_key(self, key: str) -> TimerRow | None:
         _text(key, 200)
-        row = self.db.execute("SELECT * FROM timers WHERE idempotency_key=?", (key,)).fetchone()
+        row = self.db.execute(
+            f"SELECT {TIMER_COLUMNS} FROM timers WHERE idempotency_key=?", (key,)
+        ).fetchone()
         return _timer(row) if row else None
 
     def insert_timer(
@@ -403,7 +546,10 @@ class AlwaysOnStore:
         interval_minutes: int = 0,
         local_time: str = "",
         zone: str = "",
+        route: Route | None = None,
     ) -> int | None:
+        selected = route or self.default_route
+        self.check_route(selected)
         utc_stamp(created_at)
         utc_stamp(due_at)
         _text(note, 16000)
@@ -438,7 +584,8 @@ class AlwaysOnStore:
             raise ValueError("Invalid one-shot timer")
         cursor = self.db.execute(
             "INSERT OR IGNORE INTO timers(created_at,due_at,session_mode,note,idempotency_key,"
-            "repeat,interval_minutes,local_time,zone) VALUES(?,?,?,?,?,?,?,?,?)",
+            "repeat,interval_minutes,local_time,zone,origin_instance,conversation_id,route_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 created_at,
                 due_at,
@@ -449,6 +596,9 @@ class AlwaysOnStore:
                 interval_minutes,
                 local_time,
                 zone,
+                selected.instance_id,
+                selected.conversation_id,
+                selected.route_id,
             ),
         )
         return (
@@ -462,14 +612,18 @@ class AlwaysOnStore:
         return [
             _timer(row)
             for row in self.db.execute(
-                "SELECT * FROM timers WHERE status='pending' AND due_at<=? "
+                f"SELECT {TIMER_COLUMNS} FROM timers WHERE status='pending' "
+                "AND conversation_id=? AND due_at<=? "
                 "ORDER BY due_at,id LIMIT ?",
-                (now_iso, limit),
+                (DEFAULT_CONVERSATION, now_iso, limit),
             )
         ]
 
     def next_timer_due(self) -> str | None:
-        row = self.db.execute("SELECT MIN(due_at) FROM timers WHERE status='pending'").fetchone()
+        row = self.db.execute(
+            "SELECT MIN(due_at) FROM timers WHERE status='pending' AND conversation_id=?",
+            (DEFAULT_CONVERSATION,),
+        ).fetchone()
         return str(row[0]) if row and row[0] is not None else None
 
     def advance_timer(self, timer_id: int, next_due_iso: str) -> bool:
@@ -504,8 +658,9 @@ class AlwaysOnStore:
         with self._atomic():
             if prefix == "t":
                 result = self.db.execute(
-                    "UPDATE timers SET status='cancelled' WHERE id=? AND status='pending'",
-                    (item_id,),
+                    "UPDATE timers SET status='cancelled' WHERE id=? AND status='pending' "
+                    "AND conversation_id=?",
+                    (item_id, DEFAULT_CONVERSATION),
                 )
                 if result.rowcount != 1:
                     return False
@@ -516,30 +671,35 @@ class AlwaysOnStore:
                     (f"timer:{item_id}", f"timer:{item_id}:*"),
                 )
                 return True
-            row = self.db.execute("SELECT group_key FROM outbox WHERE id=?", (item_id,)).fetchone()
+            row = self.db.execute(
+                "SELECT group_key FROM outbox WHERE id=? AND channel_instance=? AND route_id=?",
+                (item_id, DEFAULT_INSTANCE, self.default_route.route_id),
+            ).fetchone()
             if row is None:
                 return False
             statuses = {
                 r[0]
-                for r in self.db.execute("SELECT status FROM outbox WHERE group_key=?", (row[0],))
+                for r in self.db.execute(
+                    "SELECT status FROM outbox WHERE channel_instance=? AND group_key=?",
+                    (DEFAULT_INSTANCE, row[0]),
+                )
             }
             if not statuses or not statuses <= {"pending", "failed"}:
                 return False
             return (
                 self.db.execute(
-                    "UPDATE outbox SET status='cancelled' WHERE group_key=? "
+                    "UPDATE outbox SET status='cancelled' WHERE channel_instance=? AND group_key=? "
                     "AND status IN ('pending','failed')",
-                    (row[0],),
+                    (DEFAULT_INSTANCE, row[0]),
                 ).rowcount
                 > 0
             )
 
     @property
     def patrol_session(self) -> str | None:
-        row = self.db.execute("SELECT value FROM meta WHERE key='patrol_session'").fetchone()
-        return str(row[0]) if row else None
+        return self.native_route(self.default_route, "isolated")
 
     def remember_patrol_session(self, native_id: str) -> None:
         if not isinstance(native_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", native_id):
             raise ValueError("Invalid native session identifier")
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES('patrol_session',?)", (native_id,))
+        self.set_native_route(self.default_route, "isolated", native_id)

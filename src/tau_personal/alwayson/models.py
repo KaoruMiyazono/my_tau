@@ -1,14 +1,17 @@
-"""Platform V1 data contracts; no transport, Native session or credential objects."""
+"""Platform V2 data contracts; no transport, Native session or credential objects."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from tau_agent.types import JSONValue
+from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
 
-# V1 vocabulary/binding are deliberately unchanged. New routes/sources require P2.
-Source = Literal["telegram", "timer"]
+Source = Literal["telegram", "timer", "web", "approval"]
 SessionMode = Literal["main", "isolated"]
 Repeat = Literal["", "daily", "weekdays", "interval"]
 LegacyBinding = tuple[int, int, int, str]
@@ -27,6 +30,43 @@ class Delivery:
     group: str
     text: str
     attempts: int
+    channel_instance: str = DEFAULT_INSTANCE
+    route_id: str = DEFAULT_ROUTE
+    scope_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceScope:
+    owner: str = field(repr=False)
+    workspace: Path = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.owner, str)
+            or not self.owner.strip()
+            or len(self.owner) > 200
+            or "\x00" in self.owner
+        ):
+            raise ValueError("Invalid service owner")
+        object.__setattr__(self, "workspace", self.workspace.resolve())
+
+    @property
+    def key(self) -> str:
+        return hashlib.sha256(
+            json.dumps(
+                [self.owner, str(self.workspace)], ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    instance_id: str
+    conversation_id: str
+    route_id: str
+    scope_version: int
+    route_version: int
+    scope_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +79,10 @@ class EventRow:
     kind: str
     payload: dict[str, JSONValue] = field(repr=False)
     status: str = "pending"
+    origin_instance: str = DEFAULT_INSTANCE
+    conversation_id: str = DEFAULT_CONVERSATION
+    route_id: str = DEFAULT_ROUTE
+    parent_run_id: int | None = None
 
     @property
     def batchable(self) -> bool:
@@ -67,3 +111,6 @@ class TimerRow:
     interval_minutes: int
     local_time: str
     zone: str
+    origin_instance: str = DEFAULT_INSTANCE
+    conversation_id: str = DEFAULT_CONVERSATION
+    route_id: str = DEFAULT_ROUTE
