@@ -165,6 +165,8 @@ PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_a
 
 **Step 1–5 已完成离线实现与验收**：状态层、定时计算/waiting、事件 Worker/双 Host、原生定时工具和 Telegram 应用装配。默认关闭主动模式，没有默认巡检或简报任务；本轮未修改真实配置或启动服务。
 
+后续硬审批/多通道方案 [039](dev-notes/039-approvals-and-multichannel-proposal-pending-review.md) 已获批准，**P0 原生可行性验证离线通过**，见 [040](dev-notes/040-approvals-native-feasibility.md)。新增 17 项测试验证最终参数/call ID、公开取消与批次边界、Worker 释放和无模型 CustomEntry 持久回灌；仅测试原型，尚未交付产品审批/新开关/r 待办或多通道服务。D7 已确认默认不自动调用模型解释；默认配置和现有业务代码均未改变。
+
 `ChannelStore` 增加 `events` / `timers` / `runs` 表与事务接口，兼容旧库，仍由原来的单连接拥有数据库。事件正文只是待处理暂存，终态逻辑清空；这不是磁盘安全擦除或零留存承诺。已开始执行的事件重启不重跑；合批领取不跨命令。状态契约见 [028](dev-notes/028-alwayson-state-foundation.md)。
 
 `runtime/timers.py` 支持单次、每日、工作日、固定分钟间隔；重复任务最多补最近一次，daily/weekdays 迟到达到 12h 即跳过，interval 使用 `min(2×间隔, 60)` 分钟窗口。单次提醒没有 TTL，停机很久仍可排队一次。DST 不存在的重复时刻跳过当日、歧义时刻默认取第一次；显式首次 due 保留秒/微秒及已选定的 fold。`TimerLoop` 可注入时钟/等待，只写内部事件，不调用模型或发送消息。
