@@ -38,6 +38,11 @@ dev = [
     "ruff>=0.5",
 ]
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.9.0",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tau_ai", "src/tau_agent", "src/tau_coding"]
 
