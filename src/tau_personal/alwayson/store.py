@@ -130,6 +130,13 @@ class PlatformStore(AlwaysOnStore):
                 return False
             rejection = None
             if (
+                kind in {"new", "resume", "compact"}
+                and self.db.execute(
+                    "SELECT 1 FROM approval_slots WHERE conversation_id=?", (DEFAULT_CONVERSATION,)
+                ).fetchone()
+            ):
+                rejection = "请先解决当前会话的主人审批；本次未切换或调用模型。"
+            if rejection is None and (
                 (kind == "prompt" and (not text.strip() or len(text) > 16000))
                 or (
                     kind == "resume"
@@ -140,9 +147,9 @@ class PlatformStore(AlwaysOnStore):
                 or (kind in {"new", "compact"} and bool(text))
             ):
                 rejection = "参数无效或输入超过 16000 字符；本次未执行。"
-            elif self.event_backlog() >= capacity:
+            elif rejection is None and self.event_backlog() >= capacity:
                 rejection = "等待队列已满；本次未执行。"
-            elif self.counts()[0] >= 32:
+            elif rejection is None and self.counts()[0] >= 32:
                 rejection = "发送积压；本次未执行，请稍后使用新的消息重试。"
             if rejection:
                 self.db.execute("UPDATE requests SET status='rejected' WHERE id=?", (message_id,))

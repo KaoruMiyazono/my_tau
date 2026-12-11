@@ -8,9 +8,11 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
+from tau_personal.alwayson.approval_guards import observe_clock
 from tau_personal.alwayson.models import BindingMismatch, Delivery, Route, ServiceScope
 from tau_personal.alwayson.ports import DeliveryEncoder
 from tau_personal.alwayson.schema import DEFAULT_CONVERSATION, DEFAULT_INSTANCE, DEFAULT_ROUTE
@@ -282,15 +284,30 @@ class RoutingStore:
         if instance_id != DEFAULT_INSTANCE or route_id != DEFAULT_ROUTE:
             self._explicit()
         with self._write():
+            approval_now = datetime.fromtimestamp(now, UTC).isoformat(timespec="microseconds")
+            if self.db.execute("SELECT 1 FROM meta WHERE key='approval_clock'").fetchone():
+                approval_now = observe_clock(self.db, approval_now)
             row = self.db.execute(
                 """SELECT id,group_key,text,attempts,channel_instance,route_id
              FROM outbox AS candidate WHERE channel_instance=? AND (? IS NULL OR route_id=?)
-             AND status='pending' AND not_before<=? AND NOT EXISTS(
+             AND status='pending' AND not_before<=?
+             AND (group_key NOT GLOB 'approval:*:request' OR EXISTS(
+               SELECT 1 FROM approval_requests a JOIN runs r ON r.id=a.run_id
+               WHERE candidate.group_key='approval:'||a.run_id||':request'
+               AND candidate.channel_instance=r.origin_instance AND candidate.route_id=r.route_id
+               AND a.ready_at IS NOT NULL AND r.status='parked' AND a.expires_at>?)
+             ) AND NOT EXISTS(
              SELECT 1 FROM outbox AS prior WHERE prior.channel_instance=candidate.channel_instance
              AND prior.group_key=candidate.group_key AND prior.part<candidate.part
              AND prior.status!='sent')
              ORDER BY id LIMIT 1""",
-                (instance_id, route_id, route_id, now),
+                (
+                    instance_id,
+                    route_id,
+                    route_id,
+                    now,
+                    approval_now,
+                ),
             ).fetchone()
             if row is None:
                 return None

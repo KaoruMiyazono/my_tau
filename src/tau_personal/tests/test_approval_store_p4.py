@@ -222,11 +222,12 @@ def test_short_code_collision_retries_are_bounded_and_failed_reservation_rolls_b
         assert state.db.execute(
             "SELECT status,pending_call,version FROM runs WHERE id=?", (second.run_id,)
         ).fetchone() == ("running", "", 1)
+        # Preclaim before the slot exists, preserving the reservation race/CAS assertion.
+        third = new_context(state, other)
         codes = iter(["AAAAAAAAAA", "BBBBBBBBBB"])
         repo.reserve(
             second, {}, "second", expected_version=1, now=T0, code_factory=lambda: next(codes)
         )
-        third = new_context(state, other)
         with pytest.raises(ApprovalFailure, match="conflict"):
             repo.reserve(third, {}, "third", expected_version=1, now=T0)
         assert state.db.execute("SELECT COUNT(*) FROM approval_slots").fetchone() == (2,)
@@ -401,15 +402,11 @@ def test_main_approval_slot_also_blocks_patrol_on_same_conversation(tmp_path: Pa
     try:
         repo, ctx = reserve_ready(state)
         ident = state.insert_event("timer", "synthetic-patrol", "isolated", "timer", {}, T0)
-        assert ident is not None and state.claim_routed_event() is not None
-        run = state.start_run("timer", "isolated", [ident], T0)
-        state.set_native_route(ctx.route, "isolated", "synthetic-patrol-native")
-        state.bind_run_session(run, "synthetic-patrol-native")
-        other = replace(
-            ctx, run_id=run, mode="isolated", native_session_id="synthetic-patrol-native"
-        )
-        with pytest.raises(ApprovalFailure, match="conflict"):
-            repo.reserve(other, {}, "patrol", expected_version=1, now=T0)
+        assert ident is not None and state.claim_routed_event() is None
+        # Synthetic stale claim cannot bypass the P5 admission barrier either.
+        state.db.execute("UPDATE events SET status='claimed' WHERE id=?", (ident,))
+        with pytest.raises(ValueError, match="Conversation requires approval"):
+            state.start_run("timer", "isolated", [ident], T0)
         assert state.db.execute("SELECT COUNT(*) FROM approval_slots").fetchone() == (1,)
     finally:
         state.aclose()

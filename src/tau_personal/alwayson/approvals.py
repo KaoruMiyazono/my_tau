@@ -22,6 +22,7 @@ from tau_personal.alwayson.approval_freeze import (
     valid_code,
     verify_frozen,
 )
+from tau_personal.alwayson.approval_guards import observe_clock
 from tau_personal.alwayson.approval_models import (
     ApprovalActor,
     ApprovalFailure,
@@ -36,7 +37,6 @@ from tau_personal.alwayson.approval_models import (
 )
 from tau_personal.alwayson.models import Route, SessionMode
 from tau_personal.alwayson.store import PlatformStore
-from tau_personal.alwayson.validation import utc_stamp
 
 
 class ApprovalStore:
@@ -63,19 +63,7 @@ class ApprovalStore:
         return self.store.default_route.scope_id
 
     def _clock(self, now: str) -> str:
-        try:
-            utc_stamp(now)
-        except ValueError:
-            raise ApprovalFailure("clock") from None
-        row = self.db.execute("SELECT value FROM meta WHERE key='approval_clock'").fetchone()
-        if row:
-            try:
-                utc_stamp(str(row[0]))
-            except ValueError:
-                raise ApprovalFailure("clock") from None
-        effective = max(now, str(row[0])) if row else now
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES('approval_clock',?)", (effective,))
-        return effective
+        return observe_clock(self.db, now)
 
     def policy(self, tool: str) -> Rule:
         scope = self._scope(mutate=False)

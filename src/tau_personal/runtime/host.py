@@ -21,8 +21,14 @@ from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
 from tau_coding.session_manager import SessionManager, validate_session_id
 from tau_coding.session_preparation import PreparedCodingSession, prepare_coding_session
+from tau_personal.alwayson.parking import ParkedOutcome
 from tau_personal.memory import MemoryConfig
-from tau_personal.runtime.alwayson_environment import AlwaysOnBinding, binding_environment
+from tau_personal.runtime.alwayson_environment import (
+    AlwaysOnBinding,
+    binding_environment,
+    require_run,
+)
+from tau_personal.runtime.approvals_runtime import ApprovalRuntime, approval_environment
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -109,6 +115,7 @@ class RunResult:
     text: str
     diagnostic: Diagnostic | None = None
     empty_reply: bool = False
+    parked: ParkedOutcome | None = None
 
 
 class CodingSessionHost:
@@ -124,10 +131,16 @@ class CodingSessionHost:
         gate: GateClient | None = None,
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
+        approvals: ApprovalRuntime | None = None,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
         self.alwayson = alwayson if settings.alwayson_enabled else None
+        self.approvals = approvals
+        if approvals is not None:
+            approvals.validate_settings(settings)
+            if self.alwayson is None or self.alwayson.store is not approvals.store:
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
         if memory is not None and memory.config != settings.memory:
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.BINDING))
         self.memory = memory or (MemoryRuntime(settings.memory) if settings.memory else None)
@@ -174,6 +187,7 @@ class CodingSessionHost:
         gate: GateClient | None = None,
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
+        approvals: ApprovalRuntime | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
@@ -185,6 +199,7 @@ class CodingSessionHost:
             gate=gate,
             consolidator=consolidator,
             allow_consolidation=allow_consolidation,
+            approvals=approvals,
         )
         try:
             if host.memory is not None:
@@ -251,6 +266,8 @@ class CodingSessionHost:
             managed.append(Path(__file__).parents[1] / "extensions" / "alwayson_tools.py")
         if settings.memory is not None:
             managed.append(Path(__file__).parents[1] / "extensions" / "memory_tools.py")
+        if self.approvals is not None:
+            managed.append(Path(__file__).parents[1] / "extensions" / "approvals_tools.py")
         extra_paths = tuple(dict.fromkeys((*managed, *settings.extension_paths)))
         allowed = {"watch_status", "health_summary"}
         if settings.alwayson_enabled:
@@ -291,7 +308,13 @@ class CodingSessionHost:
             skills_enabled=settings.skills_enabled,
             extensions_enabled=settings.extensions_enabled,
             extension_paths=extra_paths,
-            allowed_tool_names=frozenset(allowed) if settings.health_mode else None,
+            allowed_tool_names=(
+                frozenset(allowed | self.approvals.registry.names)
+                if self.approvals is not None
+                else frozenset(allowed)
+                if settings.health_mode
+                else None
+            ),
             project_extensions_enabled=settings.project_extensions_enabled,
             auto_compact_enabled=settings.auto_compact_enabled,
         )
@@ -306,6 +329,13 @@ class CodingSessionHost:
             await prepared.abort()
             raise
         try:
+            if self.approvals is not None and (
+                session.resource_diagnostics
+                or not self.approvals.registry.names <= {tool.name for tool in session.tools}
+                or not {tool.name for tool in session.tools}
+                <= allowed | self.approvals.registry.names
+            ):
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
             if settings.alwayson_enabled and not {
                 "schedule_task",
                 "list_waiting",
@@ -349,7 +379,11 @@ class CodingSessionHost:
             if self.memory is not None
             else None
         )
-        with binding_environment(self.alwayson), memory_environment(memory_binding):
+        with (
+            binding_environment(self.alwayson),
+            memory_environment(memory_binding),
+            approval_environment(self.approvals),
+        ):
             if self.settings.health_mode:
                 async with watch_environment(self.settings.watch_data_root):
                     return await prepare_coding_session(config)
@@ -368,6 +402,42 @@ class CodingSessionHost:
             self.preview_warnings += 1
 
     async def execute(
+        self,
+        operation: Operation,
+        text: str = "",
+        *,
+        on_progress: Callable[[Progress], None] | None = None,
+    ) -> RunResult:
+        if self.approvals is None:
+            return await self._execute_native(operation, text, on_progress=on_progress)
+        assert self.alwayson is not None
+        if self.session.resource_diagnostics or any(
+            tool.parameters != self.approvals.registry.tool(tool.name).parameters
+            for tool in self.session.tools
+            if tool.name in self.approvals.registry.names
+        ):
+            return RunResult(False, "审批 profile 的资源/工具登记不一致；未调用模型。")
+        lease = require_run(self.alwayson)
+        if (
+            lease.route is None
+            or self.approvals.store.db.execute(
+                "SELECT 1 FROM approval_slots WHERE conversation_id=?",
+                (lease.route.conversation_id,),
+            ).fetchone()
+        ):
+            return RunResult(False, "请先解决当前会话的主人审批；未切换或调用模型。")
+        with self.approvals.turn(self.session, self.alwayson) as turn:
+            try:
+                result = await self._execute_native(operation, text, on_progress=on_progress)
+            except BaseException:
+                outcome = await self.approvals.settle_drained(turn)
+                if outcome is not None:
+                    return RunResult(True, "", empty_reply=True, parked=outcome)
+                raise
+            outcome = await self.approvals.settle_drained(turn)
+            return RunResult(True, "", empty_reply=True, parked=outcome) if outcome else result
+
+    async def _execute_native(
         self,
         operation: Operation,
         text: str = "",

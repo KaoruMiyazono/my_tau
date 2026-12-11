@@ -244,7 +244,8 @@ class AlwaysOnStore(RoutingStore):
             where = " AND conversation_id=? AND source IN ('telegram','timer')" if legacy else ""
             row = self.db.execute(
                 f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending'{where} "
-                "ORDER BY id LIMIT 1",
+                "AND NOT EXISTS(SELECT 1 FROM approval_slots s "
+                "WHERE s.conversation_id=events.conversation_id) ORDER BY id LIMIT 1",
                 (DEFAULT_CONVERSATION,) if legacy else (),
             ).fetchone()
             if row is None:
@@ -290,7 +291,8 @@ class AlwaysOnStore(RoutingStore):
             where = " AND conversation_id=?" if route is None else ""
             rows = self.db.execute(
                 f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending'{where} "
-                "ORDER BY id LIMIT ?",
+                "AND NOT EXISTS(SELECT 1 FROM approval_slots s "
+                "WHERE s.conversation_id=events.conversation_id) ORDER BY id LIMIT ?",
                 (DEFAULT_CONVERSATION, limit) if route is None else (limit,),
             ).fetchall()
             result = []
@@ -386,6 +388,10 @@ class AlwaysOnStore(RoutingStore):
             first = events[0]
             assert first is not None
             route = self.route(first.route_id)
+            if self.db.execute(
+                "SELECT 1 FROM approval_slots WHERE conversation_id=?", (route.conversation_id,)
+            ).fetchone():
+                raise ValueError("Conversation requires approval disposition")
             if any(
                 event is not None
                 and (event.origin_instance, event.conversation_id, event.route_id)

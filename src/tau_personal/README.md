@@ -174,7 +174,9 @@ PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_a
 
 **P3 Source/Sender/Service 已离线完成**，见 [043](dev-notes/043-async-service-sources-and-senders.md)：旧 `Application.start/handle/send_one/aclose` 委托同一中立 Service，不另开平台连接；Source 先鉴权/解析，经可撤销 Ingress 准入，唯一 Dispatcher 领取并分通道投递。SDK 显式多通道装配需 ServiceScope 和 routed Always-On Worker/Timers；原生历史按 conversation/mode 隔离，Host 缓存最多 4 个 conversation，定时任务返回原路由。默认仍只有 Telegram，所有旧命令和独立本地查询队列保留。新增 66 项测试，个人 881 / 全量 UTC 3128 passed、2 skipped。没有新增真实 Web/监听端口或产品多通道配置开关；非默认 SDK 入口目前仅支持普通 prompt，不把任意本地命令/审批答案交给模型。审批与完整 P7 验收仍未交付。
 
-**P4 审批 V3 存储基础已离线完成**，见 [044](dev-notes/044-approval-v3-storage-foundation.md)：空规则、64 KiB 严格 JSON/完整上下文 hash、随机短码、版本 CAS、72h/48h 期限、跨主/巡检唯一槽和分级元数据待办。新增 108 项测试；个人 989 / 全量 UTC 3236 passed、2 skipped。默认不开审批、不拦截现有工具；`runtime.approvals_enabled=false` 兼容，true 明确报“尚未就绪”。可信本地 SDK 仅通过 `approval_access="inspect"` 操作合成/检查状态，该连接不能驱动 Service/Worker/Dispatcher/Timers；未决/unknown 不能按默认关闭模式启动。**没有产品 Park、审批卡/答案命令、工具执行、结果回灌或槽释放**，r 取消仍拒绝，P5–P7 尚未交付。
+**P4 审批 V3 存储基础已离线完成**，见 [044](dev-notes/044-approval-v3-storage-foundation.md)：空规则、64 KiB 严格 JSON/完整上下文 hash、随机短码、版本 CAS、72h/48h 期限、跨主/巡检唯一槽和分级元数据待办。新增 108 项测试；个人 989 / 全量 UTC 3236 passed、2 skipped。默认不开审批、不拦截现有工具；`runtime.approvals_enabled=false` 兼容，true 明确报“尚未就绪”。可信本地 SDK 仅通过 `approval_access="inspect"` 操作合成/检查状态，未显式 P5 绑定的检查连接不能驱动 Service/Worker/Dispatcher/Timers；未决/unknown 不能按默认关闭模式启动。**P4 该片没有产品 Park、审批卡/答案命令、工具执行、结果回灌或槽释放**；r 取消仍拒绝，后续 SDK Park 进展见下方 P5，产品闭环仍不可用。
+
+**P5 硬 Park 已离线完成（仅显式 SDK binding）**，见 [045](dev-notes/045-native-hard-park-managed-tools.md)：受限托管 profile、最终 executor 后 hook 参数冻结、原子 Park/输入终结/卡片、公开取消并排空、持久 Native 证明后的 ready、同会话屏障与另一会话继续、只读恢复/不确定分支隔离。新增 41 项测试，个人 1030 / 全量 UTC 3277 passed、2 skipped。CLI 审批 true 仍报尚未就绪；没有真实内置可审批业务工具、主人答案、直接 effect、结果回灌或槽释放，完整 Service/期限/查询装配仍待 P6/P7。
 
 **未来获授权启动时会原位升级平台 schema（现为 V3）**，即使主动模式关闭；本轮没有打开真实平台库。仍用 `telegram.sqlite3`/`telegram.lock`、FULL，不擅改 journal_mode；升级后不应运行旧二进制写新库，不提供自动降级/重放。SDK 新通道 API 需显式 `ServiceScope(owner,canonical workspace)`，隐式旧兼容身份不能扩权；已经升级成隐式 scope 的库需另外显式确认 adopt，不从 Bot ID 猜 memory.owner。审批规则/r 仅有本地存储基础，产品审批仍不可启用；D7 默认不自动调用模型解释。未操作真实配置/模型/服务。
 

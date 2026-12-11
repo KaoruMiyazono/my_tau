@@ -13,6 +13,7 @@ from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import EventRow, Route, SessionMode, Source
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.alwayson_environment import run_environment
+from tau_personal.runtime.approvals_runtime import ApprovalRuntime
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -52,6 +53,7 @@ class Worker:
         query: Callable[[QueryOperation, str], Awaitable[RunResult]] | None = None,
         event_factory: EventFactory | None = None,
         routed_factory: RoutedFactory | None = None,
+        park_runtime: ApprovalRuntime | None = None,
         now_fn: Callable[[], datetime] = utc_now,
         wait_fn: WaitFn = wait_any,
         batch_wait: float = 3.0,
@@ -71,6 +73,9 @@ class Worker:
         if type(batch_wait) not in {int, float} or not math.isfinite(batch_wait) or batch_wait < 0:
             raise ValueError("Invalid batch wait")
         self.store, self.factory = store, factory
+        self.park_runtime = park_runtime
+        if park_runtime is not None and routed_factory is None:
+            raise ValueError("Park requires a routed event owner")
         self.routed_factory = routed_factory
         self.active_route = store.default_route
         self._cached: dict[str, tuple[CodingSessionHost | None, CodingSessionHost | None]] = {}
@@ -104,7 +109,10 @@ class Worker:
         if self.runner is not None or self.closing:
             raise RuntimeError("Worker may only be started once")
         try:
-            require_runtime_safe(self.store.db, self.store.approval_access)
+            if self.park_runtime is not None:
+                self.park_runtime.check_start(self.store)
+            else:
+                require_runtime_safe(self.store.db, self.store.approval_access)
         except Exception as error:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
         if self.event_factory is not None:
@@ -312,6 +320,8 @@ class Worker:
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
                     if self.routed_factory is not None and not host.settings.alwayson_enabled:
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.CONDITION))
+                    if self.park_runtime is not None and host.approvals is not self.park_runtime:
+                        raise SafeFailure(Diagnostic(Stage.STATE, Reason.RESOURCE))
                 else:
                     assert self.factory is not None
                     host = (
@@ -382,7 +392,12 @@ class Worker:
         if not task.cancelled():
             task.exception()
 
+    def _parked(self) -> bool:
+        return self.park_runtime is not None and self.park_runtime.outcome(self._run_id) is not None
+
     def _finish(self, job: Job, status: str, reply: str, *, silent: bool = False) -> None:
+        if self._parked():
+            return  # DB authority wins on normal/cancel/timeout/error/shutdown paths
         if self._run_id is None:
             self.store.finish(job.message_id, status, reply)
         else:
@@ -447,6 +462,9 @@ class Worker:
                 try:
                     result = self.active.result()
                 except Exception as error:
+                    if self._parked():
+                        finished = True
+                        return
                     diagnostic = exception_diagnostic(
                         error,
                         Stage.REQUEST
@@ -477,6 +495,10 @@ class Worker:
                     self.last_diagnostic = result.diagnostic or Diagnostic(
                         Stage.REQUEST, Reason.UNKNOWN
                     )
+            if self._parked():
+                finished = True
+                self.last_diagnostic = None
+                return
             if status != "succeeded" and self.last_diagnostic is not None:
                 self.last_diagnostic_message = job.message_id
                 reply += "\n" + self.last_diagnostic.status_text()
@@ -493,7 +515,7 @@ class Worker:
             finished = True
         except asyncio.CancelledError:
             await self._drain_active()
-            if self._run_id is not None and not finished:
+            if self._run_id is not None and not finished and not self._parked():
                 self.last_diagnostic = Diagnostic(Stage.SHUTDOWN, Reason.CANCELLED)
                 self.last_diagnostic_message = job.message_id
                 self._finish(
@@ -527,6 +549,8 @@ class Worker:
         return Job(first.id, cast(Operation, first.kind), text)
 
     async def _run_events(self) -> None:
+        if self.park_runtime is not None:
+            await self.park_runtime.recover()
         while not self.closing and not self.stop_event.is_set():
             self.wake_event.clear()
             first = (

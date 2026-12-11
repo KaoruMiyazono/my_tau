@@ -3,6 +3,24 @@
 import sqlite3
 
 from tau_personal.alwayson.approval_models import ApprovalFailure
+from tau_personal.alwayson.validation import utc_stamp
+
+
+def observe_clock(db: sqlite3.Connection, now: str) -> str:
+    """Observe within the caller's transaction; never extend an observed deadline."""
+    try:
+        utc_stamp(now)
+    except ValueError:
+        raise ApprovalFailure("clock") from None
+    row = db.execute("SELECT value FROM meta WHERE key='approval_clock'").fetchone()
+    if row:
+        try:
+            utc_stamp(str(row[0]))
+        except ValueError:
+            raise ApprovalFailure("clock") from None
+    effective = max(now, str(row[0])) if row else now
+    db.execute("INSERT OR REPLACE INTO meta VALUES('approval_clock',?)", (effective,))
+    return effective
 
 
 def require_runtime_safe(db: sqlite3.Connection, approval_access: str) -> None:

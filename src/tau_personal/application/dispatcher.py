@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tau_personal.runtime.approvals_runtime import ApprovalRuntime
 
 from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import SendOutcome
@@ -21,9 +25,14 @@ class Dispatcher:
         senders: Sequence[Sender],
         *,
         clock: Callable[[], float] = time.time,
+        park_runtime: ApprovalRuntime | None = None,
     ) -> None:
-        require_runtime_safe(store.db, store.approval_access)
+        if park_runtime is not None:
+            park_runtime.check_start(store)
+        else:
+            require_runtime_safe(store.db, store.approval_access)
         self.store, self.clock = store, clock
+        self.park_runtime = park_runtime
         self.senders = {sender.instance_id: sender for sender in senders}
         if len(self.senders) != len(senders):
             raise ValueError("Duplicate Sender registration")
@@ -33,7 +42,7 @@ class Dispatcher:
 
     async def send_one(self) -> bool:
         async with self._lock:
-            if self.closing:
+            if self.closing or self.park_runtime is not None and not self.park_runtime.active:
                 return False
             instances = list(self.senders)
             for _ in instances:
