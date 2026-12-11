@@ -10,10 +10,11 @@ from typing import Any
 from .cache import MetadataCache
 from .commands import build_mcp_command_handler
 from .config import load_mcp_config
+from .direct_tools import build_direct_tools
+from .lifecycle import McpLifecycleManager
 from .manager import McpServerManager, SessionFactory
 from .proxy_tool import build_mcp_proxy_tool
-
-_IDLE_CHECK_INTERVAL_SECONDS = 30.0
+from .trust import ProjectTrustStore
 
 
 def _update_sidebar(context: Any, manager: McpServerManager) -> None:
@@ -42,6 +43,7 @@ def create_mcp_extension(
     def setup(tau: Any) -> None:
         paths = tau.context.paths
         cache = MetadataCache(paths.home / "mcp-cache.json")
+        trust_store = ProjectTrustStore(paths.home / "mcp-trust.json")
         initial_config = load_mcp_config(
             tau_home=paths.home,
             agents_home=paths.agents_home,
@@ -51,11 +53,10 @@ def create_mcp_extension(
             initial_config,
             cache,
             session_factory=session_factory,
+            trust_store=trust_store,
         )
         manager.load_cached_catalog()
 
-        # Keep a mutable reference so session_start can swap in the authoritative
-        # cwd/project-trust config without replacing the registered tool closure.
         active_context: list[Any] = []
         background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -64,21 +65,28 @@ def create_mcp_extension(
                 with contextlib.suppress(Exception):
                     _update_sidebar(active_context[-1], manager)
 
+        lifecycle = McpLifecycleManager(manager, on_state_change=_refresh_sidebar)
+
+        def _on_server_connected(server_name: str) -> None:
+            lifecycle.mark_activated(server_name)
+            lifecycle.reset_backoff(server_name)
+            _refresh_sidebar()
+
+        manager.set_on_server_connected(_on_server_connected)
+
+        # Register the single low-context `mcp` proxy tool.
         tau.register_tool(build_mcp_proxy_tool(manager))
+        # Synchronously promote any cached tools opted into `directTools`.
+        for direct_tool in build_direct_tools(manager):
+            tau.register_tool(direct_tool)
+
         tau.register_command(
             "mcp",
             build_mcp_command_handler(manager, on_state_change=_refresh_sidebar),
             description="Inspect and manage MCP servers and cached tools",
-            usage="/mcp [status | tools [server] | connect | reconnect | disconnect]",
+            usage="/mcp [status | tools | connect | reconnect | disconnect | disable | enable]",
             aliases=("mcp-adapter",),
         )
-
-        async def _idle_reaper_loop() -> None:
-            while True:
-                await asyncio.sleep(_IDLE_CHECK_INTERVAL_SECONDS)
-                closed = await manager.close_idle()
-                if closed:
-                    _refresh_sidebar()
 
         async def _connect_eager_servers() -> None:
             for name, cfg in list(manager.config.servers.items()):
@@ -102,25 +110,30 @@ def create_mcp_extension(
                 cwd=context.cwd,
             )
             manager.update_config(session_config)
+            manager.set_cwd(context.cwd)
             manager.set_project_trusted(bool(context.project_trusted))
+            ui = getattr(context, "ui", None)
+            confirm_fn = getattr(ui, "confirm", None)
+            manager.set_ui_confirm(
+                has_ui=bool(getattr(context, "has_ui", False)),
+                confirm_fn=confirm_fn if callable(confirm_fn) else None,
+            )
             manager.load_cached_catalog()
             _update_sidebar(context, manager)
 
-            loop = asyncio.get_running_loop()
-            reaper = loop.create_task(_idle_reaper_loop())
-            background_tasks.add(reaper)
-            reaper.add_done_callback(background_tasks.discard)
+            lifecycle.start()
 
             if any(
                 cfg.lifecycle in ("eager", "keep-alive") and manager.is_server_blocked(cfg) is None
                 for cfg in session_config.servers.values()
             ):
-                eager_task = loop.create_task(_connect_eager_servers())
+                eager_task = asyncio.get_running_loop().create_task(_connect_eager_servers())
                 background_tasks.add(eager_task)
                 eager_task.add_done_callback(background_tasks.discard)
 
         async def _on_session_shutdown(event: Any, context: Any) -> None:
             del event
+            await lifecycle.stop()
             for task in list(background_tasks):
                 task.cancel()
             if background_tasks:

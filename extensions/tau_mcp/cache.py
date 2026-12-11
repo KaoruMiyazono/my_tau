@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .types import CachedTool, ServerCacheEntry, ServerConfig, ToolAnnotations
+from .types import CachedResource, CachedTool, ServerCacheEntry, ServerConfig, ToolAnnotations
 
 CACHE_VERSION = 1
 
@@ -78,6 +78,15 @@ def _serialize_entry(entry: ServerCacheEntry) -> dict[str, Any]:
             }
             for tool in entry.tools
         ],
+        "resources": [
+            {
+                "uri": res.uri,
+                "name": res.name,
+                "description": res.description,
+                "mime_type": res.mime_type,
+            }
+            for res in entry.resources
+        ],
     }
 
 
@@ -113,11 +122,32 @@ def _deserialize_entry(raw: Any) -> ServerCacheEntry | None:
                     annotations=_deserialize_annotations(item.get("annotations")),
                 )
             )
+    resources: list[CachedResource] = []
+    raw_resources = raw.get("resources")
+    if isinstance(raw_resources, list):
+        for item in raw_resources:
+            if not isinstance(item, dict):
+                continue
+            uri = item.get("uri")
+            name = item.get("name")
+            if not isinstance(uri, str) or not isinstance(name, str):
+                continue
+            desc = item.get("description")
+            mime = item.get("mime_type")
+            resources.append(
+                CachedResource(
+                    uri=uri,
+                    name=name,
+                    description=desc if isinstance(desc, str) else "",
+                    mime_type=mime if isinstance(mime, str) else None,
+                )
+            )
     return ServerCacheEntry(
         config_hash=config_hash,
         cached_at=float(cached_at),
         instructions=instructions,
         tools=tuple(tools),
+        resources=tuple(resources),
     )
 
 

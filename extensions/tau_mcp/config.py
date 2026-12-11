@@ -11,6 +11,7 @@ from typing import Any
 
 from .types import (
     AdapterSettings,
+    ApproveToolsPolicy,
     ConfigSourceScope,
     LifecycleMode,
     McpConfig,
@@ -282,6 +283,13 @@ def _build_server_config(
     elif isinstance(raw_direct, list):
         direct_tools = _parse_string_tuple(raw_direct)
 
+    approve_tools: ApproveToolsPolicy = "none"
+    raw_approve = raw.get("approveTools")
+    if isinstance(raw_approve, str) and raw_approve in ("none", "destructive", "all"):
+        approve_tools = raw_approve  # type: ignore[assignment]
+    elif isinstance(raw_approve, list):
+        approve_tools = _parse_string_tuple(raw_approve)
+
     description = raw.get("description")
     desc_str = description.strip() if isinstance(description, str) and description.strip() else None
 
@@ -304,6 +312,7 @@ def _build_server_config(
         disabled=disabled,
         tool_prefix=tool_prefix,
         direct_tools=direct_tools,
+        approve_tools=approve_tools,
         include_tools=_parse_string_tuple(raw.get("includeTools")),
         exclude_tools=_parse_string_tuple(raw.get("excludeTools")),
         search_keywords=_parse_search_keywords(raw.get("searchKeywords")),

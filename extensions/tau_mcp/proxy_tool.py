@@ -61,6 +61,14 @@ MCP_TOOL_PARAMETERS: dict[str, JSONValue] = {
         "args": {
             "description": "Arguments for `tool` (JSON object or JSON string).",
         },
+        "resources": {
+            "type": "string",
+            "description": "List cached MCP resources exposed by a server.",
+        },
+        "readResource": {
+            "type": "string",
+            "description": "Read an MCP resource by URI (requires `server`).",
+        },
     },
 }
 
@@ -114,7 +122,7 @@ def _guard_text(text: str, max_chars: int, *, label: str) -> tuple[str, str | No
     return truncated, saved_path
 
 
-def _convert_mcp_call_result(
+def convert_mcp_call_result(
     raw_result: Any,
     *,
     server_name: str,
@@ -342,6 +350,12 @@ def _render_mcp_call(arguments: Mapping[str, JSONValue]) -> str | None:
     instructions_arg = _opt_str(arguments, "instructions")
     if instructions_arg:
         return f"▸ mcp instructions {instructions_arg}"
+    resources_arg = _opt_str(arguments, "resources")
+    if resources_arg:
+        return f"▸ mcp resources {resources_arg}"
+    read_res_arg = _opt_str(arguments, "readResource")
+    if read_res_arg:
+        return f"▸ mcp readResource {read_res_arg}"
     server_arg = _opt_str(arguments, "server")
     if server_arg:
         return f"▸ mcp server {server_arg}"
@@ -383,6 +397,8 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
         search_query = _opt_str(arguments, "search")
         describe_target = _opt_str(arguments, "describe")
         tool_target = _opt_str(arguments, "tool")
+        resources_target = _opt_str(arguments, "resources")
+        read_resource_uri = _opt_str(arguments, "readResource")
 
         # 1. Connect / refresh server
         if connect_target:
@@ -561,12 +577,98 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
                     },
                 )
 
-            return _convert_mcp_call_result(
+            return convert_mcp_call_result(
                 raw_result,
                 server_name=server_name,
                 tool_name=tool_meta.name,
                 max_chars=manager.config.settings.output_guard_max_chars,
             )
+
+        # 5b. List server resources
+        if resources_target:
+            cfg = manager.config.servers.get(resources_target)
+            if cfg is None:
+                return AgentToolResult(
+                    content=[TextContent(text=f"Unknown MCP server '{resources_target}'.")],
+                    details={"mode": "resources", "error": "unknown_server"},
+                )
+            block_reason = manager.is_server_blocked(cfg)
+            if block_reason is not None:
+                msg = f"MCP server '{resources_target}' is blocked: {block_reason}"
+                return AgentToolResult(
+                    content=[TextContent(text=msg)],
+                    details={"mode": "resources", "error": "blocked"},
+                )
+            res_list = manager.get_server_resources(resources_target)
+            if res_list is None:
+                return AgentToolResult(
+                    content=[
+                        TextContent(
+                            text=(
+                                f"No cached resources for '{resources_target}'. "
+                                f'Call mcp({{"connect": "{resources_target}"}}) first.'
+                            )
+                        )
+                    ],
+                    details={"mode": "resources", "server": resources_target, "cached": False},
+                )
+            if not res_list:
+                empty_msg = f"Server '{resources_target}' exposes no resources."
+                return AgentToolResult(
+                    content=[TextContent(text=empty_msg)],
+                    details={"mode": "resources", "server": resources_target, "count": 0},
+                )
+            lines = [f"Resources on '{resources_target}' ({len(res_list)}):"]
+            for res in res_list:
+                mime = f" [{res.mime_type}]" if res.mime_type else ""
+                desc = f" — {res.description}" if res.description else ""
+                lines.append(f"- {res.uri} ({res.name}){mime}{desc}")
+            return AgentToolResult(
+                content=[TextContent(text="\n".join(lines))],
+                details={"mode": "resources", "server": resources_target, "count": len(res_list)},
+            )
+
+        # 5c. Read MCP resource by URI
+        if read_resource_uri:
+            if not server_filter:
+                return AgentToolResult(
+                    content=[TextContent(text="`readResource` requires `server` to be specified.")],
+                    details={"mode": "readResource", "error": "missing_server"},
+                )
+            try:
+                raw_res = await manager.read_resource(server_filter, read_resource_uri)
+            except Exception as exc:
+                return AgentToolResult(
+                    content=[
+                        TextContent(
+                            text=f"Failed to read resource '{read_resource_uri}': {exc}"
+                        )
+                    ],
+                    details={"mode": "readResource", "server": server_filter, "error": str(exc)},
+                )
+            contents = getattr(raw_res, "contents", None) or []
+            parts: list[str] = []
+            for item in contents:
+                item_text = getattr(item, "text", None)
+                if isinstance(item_text, str):
+                    parts.append(item_text)
+                else:
+                    uri_val = getattr(item, "uri", read_resource_uri)
+                    parts.append(f"[Binary resource content: {uri_val}]")
+            body = "\n\n".join(parts) if parts else "(empty MCP resource)"
+            guarded, saved_path = _guard_text(
+                body,
+                manager.config.settings.output_guard_max_chars,
+                label=f"resource_{server_filter}",
+            )
+            res_details: dict[str, JSONValue] = {
+                "mode": "readResource",
+                "server": server_filter,
+                "uri": read_resource_uri,
+            }
+            if saved_path is not None:
+                res_details["savedOutputPath"] = saved_path
+            return AgentToolResult(content=[TextContent(text=guarded)], details=res_details)
 
         # 6. List single server tools
         if server_filter:

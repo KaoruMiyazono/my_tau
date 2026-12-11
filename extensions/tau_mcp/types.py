@@ -11,6 +11,7 @@ LifecycleMode = Literal["lazy", "lazy-keep-alive", "eager", "keep-alive"]
 TransportKind = Literal["stdio", "streamable-http", "sse"]
 ToolPrefixMode = Literal["server", "none", "short"]
 ProjectServerPolicy = Literal["ask", "allow"]
+ApproveToolsPolicy = Literal["none", "destructive", "all"] | tuple[str, ...]
 ServerStatus = Literal["idle", "connecting", "connected", "blocked", "disabled", "error"]
 ConfigSourceScope = Literal["user", "project"]
 
@@ -49,6 +50,16 @@ class CachedTool:
 
 
 @dataclass(frozen=True, slots=True)
+class CachedResource:
+    """Serializable MCP resource metadata cached from a server."""
+
+    uri: str
+    name: str
+    description: str = ""
+    mime_type: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ServerCacheEntry:
     """Cached metadata snapshot for a single MCP server."""
 
@@ -56,6 +67,7 @@ class ServerCacheEntry:
     cached_at: float
     instructions: str | None = None
     tools: tuple[CachedTool, ...] = ()
+    resources: tuple[CachedResource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +92,7 @@ class ServerConfig:
     disabled: bool = False
     tool_prefix: ToolPrefixMode | None = None
     direct_tools: bool | tuple[str, ...] = False
+    approve_tools: ApproveToolsPolicy = "none"
     include_tools: tuple[str, ...] = ()
     exclude_tools: tuple[str, ...] = ()
     search_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)

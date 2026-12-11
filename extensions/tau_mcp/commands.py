@@ -3,9 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+from pathlib import Path
 from typing import Any
 
 from .manager import McpServerManager
+
+
+def _write_project_disabled_override(cwd: Path, server_name: str, *, disabled: bool) -> Path:
+    """Persist only ``disabled`` for ``server_name`` in ``<cwd>/.tau/mcp-adapter.json``."""
+    target = cwd / ".tau" / "mcp-adapter.json"
+    data: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    entry = servers.get(server_name)
+    if not isinstance(entry, dict):
+        entry = {}
+        servers[server_name] = entry
+    entry["disabled"] = disabled
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
 
 
 def format_status_text(manager: McpServerManager) -> str:
@@ -138,9 +169,24 @@ def build_mcp_command_handler(
                 return "Cannot run async MCP disconnect without an active event loop."
             return f"Disconnecting MCP servers: {', '.join(names) or '(none)'}"
 
+        if sub in ("disable", "enable"):
+            if not target:
+                return f"Usage: /mcp {sub} <server>"
+            if target not in manager.config.servers:
+                return f"Unknown MCP server '{target}'."
+            disabled = sub == "disable"
+            override_path = _write_project_disabled_override(
+                manager.cwd, target, disabled=disabled
+            )
+            verb = "Disabled" if disabled else "Enabled"
+            return (
+                f"{verb} MCP server '{target}' in {override_path}. "
+                "Run /reload to apply the change."
+            )
+
         return (
             "Usage: /mcp [status | tools [server] | connect [server] | "
-            "reconnect [server] | disconnect [server]]"
+            "reconnect [server] | disconnect [server] | disable <server> | enable <server>]"
         )
 
     return handle_mcp
