@@ -8,7 +8,10 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from functools import partial
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
+
+if TYPE_CHECKING:
+    from tau_personal.runtime.approval_flow import ApprovalFlow
 
 from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import Route, TimerRow
@@ -119,12 +122,20 @@ def latest_occurrence(timer: TimerRow, now: datetime) -> datetime | None:
 
 
 def fire_timer(
-    store: TimerStore, timer: TimerRow, now: datetime, *, route: Route | None = None
+    store: TimerStore,
+    timer: TimerRow,
+    now: datetime,
+    *,
+    route: Route | None = None,
+    approvals: ApprovalFlow | None = None,
 ) -> bool:
     """Insert first, then advance. No await between writes; one connection/event-loop owner."""
     now = as_utc(now)
     if isinstance(store, PlatformStore):
-        require_runtime_safe(store.db, store.approval_access)
+        if approvals is not None:
+            approvals.check_start(store)
+        else:
+            require_runtime_safe(store.db, store.approval_access)
     if route is None and timer.conversation_id != DEFAULT_CONVERSATION:
         raise ValueError("Routed timers require a routed producer")
     current = store.get_timer(timer.id)
@@ -215,6 +226,7 @@ class TimerLoop:
         check_seconds: float = CHECK_SECONDS,
         can_queue: Callable[[], bool] | None = None,
         routed: bool = False,
+        approvals: ApprovalFlow | None = None,
     ) -> None:
         if (
             isinstance(check_seconds, bool)
@@ -224,6 +236,11 @@ class TimerLoop:
             raise ValueError("Invalid timer check interval")
         if routed and not isinstance(store, PlatformStore):
             raise ValueError("Routed timers require the platform owner")
+        if approvals is not None and (
+            not isinstance(store, PlatformStore) or approvals.store is not store
+        ):
+            raise ValueError("Approval producer owner mismatch")
+        self.approvals = approvals
         self._routed = store if routed and isinstance(store, PlatformStore) else None
         self._store = store
         self._on_event_queued = on_event_queued
@@ -246,9 +263,14 @@ class TimerLoop:
     def step(self) -> int:
         try:
             if isinstance(self._store, PlatformStore):
-                require_runtime_safe(self._store.db, self._store.approval_access)
+                if self.approvals is not None:
+                    self.approvals.check_start(self._store)
+                else:
+                    require_runtime_safe(self._store.db, self._store.approval_access)
             now = as_utc(self._now())
-            queued = 0
+            queued = (
+                self.approvals.outcomes.sweep(iso_utc(now)) if self.approvals is not None else 0
+            )
             self.blocked = False
             due = (
                 self._routed.due_routed_timers(iso_utc(now))
@@ -264,6 +286,7 @@ class TimerLoop:
                     timer,
                     now,
                     route=self._routed.route(timer.route_id) if self._routed is not None else None,
+                    approvals=self.approvals,
                 )
             return queued
         except Exception as error:

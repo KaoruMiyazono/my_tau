@@ -25,7 +25,13 @@ def request_key(run_id: int) -> str:
 
 
 def park(
-    repo: ApprovalStore, context: FreezeContext, arguments: object, summary: str, *, now: str
+    repo: ApprovalStore,
+    context: FreezeContext,
+    arguments: object,
+    summary: str,
+    *,
+    now: str,
+    answer_commands: bool = False,
 ) -> ParkedOutcome:
     store = repo.store
     with store._atomic():
@@ -73,9 +79,14 @@ def park(
             "SELECT code,safe_label,safe_summary,expires_at FROM approval_requests WHERE run_id=?",
             (row.run_id,),
         ).fetchone()
+        instructions = (
+            f"/approve {owner[0]} 或 /deny {owner[0]}；批准仅入队，不表示已执行。"
+            if answer_commands
+            else "审批操作尚未开放；请勿将此卡视为已执行。"
+        )
         card = (
             f"待主人审批 r{row.run_id}\n工具：{owner[1]}\n效果：{owner[2]}\n"
-            f"到期：{owner[3]}\n代码：{owner[0]}\n审批操作尚未开放；请勿将此卡视为已执行。"
+            f"到期：{owner[3]}\n代码：{owner[0]}\n{instructions}"
         )
         parts = store._delivery_statements(request_key(row.run_id), card, route=context.route)
         if not 1 <= len(parts) <= 10:

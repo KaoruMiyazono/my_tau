@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
 from tau_personal.alwayson.approval_guards import require_runtime_safe
+from tau_personal.alwayson.approval_models import ApprovalActor
 from tau_personal.alwayson.models import (
     AdapterFailure,
     IngressReceipt,
@@ -22,6 +23,8 @@ from tau_personal.alwayson.schema import DEFAULT_INSTANCE
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.application.dispatcher import Dispatcher
 from tau_personal.runtime.alwayson_environment import AlwaysOnBinding
+from tau_personal.runtime.approval_controls import ApprovalControls
+from tau_personal.runtime.approval_flow import ApprovalFlow
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
     Reason,
@@ -73,6 +76,45 @@ class BoundIngress:
         if not self.active or not service.accepting or store is None or worker is None:
             return IngressReceipt("closed")
         store.check_route(self.route)
+        if (
+            service.approvals is not None
+            and service.controls is not None
+            and (
+                message.operation
+                in {"approve", "deny", "approval_cancel", "approval_invalid", "approval_view"}
+                or message.operation == "waiting"
+                and (not message.text or message.text.startswith("cancel r"))
+            )
+        ):
+            scope = store._requested_scope
+            assert scope is not None
+            operation = (
+                "approval_cancel"
+                if message.operation == "waiting" and message.text
+                else "approval_view"
+                if message.operation == "waiting"
+                else message.operation
+            )
+            text = (
+                message.text.removeprefix("cancel ")
+                if operation == "approval_cancel"
+                else message.text
+            )
+            capability = "approval_view" if operation == "approval_view" else "approval_answer"
+            if not prepared.principal.private or capability not in prepared.principal.capabilities:
+                return IngressReceipt("rejected")
+            return await service.controls.submit(
+                ApprovalActor(scope.owner, prepared.principal, self.route),
+                VerifiedInbound(message.external_id, operation, text),
+            )
+        if message.operation in {
+            "approve",
+            "deny",
+            "approval_cancel",
+            "approval_invalid",
+            "approval_view",
+        }:
+            return IngressReceipt("rejected")
         if (
             not prepared.principal.private
             or ("prompt" if message.operation == "prompt" else "local_control")
@@ -135,6 +177,8 @@ class Service:
         self.sources, self.senders = tuple(sources), tuple(senders)
         self.bootstrap, self.local_handler = bootstrap, local_handler
         self.clock, self.now, self.multichannel = clock, now, multichannel
+        self.approvals: ApprovalFlow | None = None
+        self.controls: ApprovalControls | None = None
         self.store: PlatformStore | None = None
         self.worker: Worker | None = None
         self.query_worker: Worker | None = None
@@ -165,7 +209,18 @@ class Service:
             await self.bootstrap(self, prepared)
             if self.store is None or self.worker is None:
                 raise ValueError("Incomplete Service assembly")
-            require_runtime_safe(self.store.db, self.store.approval_access)
+            if self.approvals is not None:
+                self.approvals.check_start(self.store)
+                if (
+                    self.worker.park_runtime is not self.approvals
+                    or self.timer_loop is None
+                    or self.timer_loop.approvals is not self.approvals
+                    or self.query_worker is not None
+                    and self.query_worker.park_runtime is not self.approvals
+                ):
+                    raise ValueError("Incomplete approval assembly")
+            else:
+                require_runtime_safe(self.store.db, self.store.approval_access)
             if (
                 self.worker.query is not None
                 or self.worker.store is not self.store
@@ -213,10 +268,16 @@ class Service:
                         item.instance_id, item.peer_ref, item.target_ref
                     )
                 self.ingresses[item.instance_id] = BoundIngress(self, item, route)
+            if self.approvals is not None:
+                await self.worker.prepare_approvals()
+                self.controls = ApprovalControls(self.approvals, self.worker.wake)
+                self.controls.start()
             self.worker.start()
             if self.query_worker is not None:
                 self.query_worker.start()
-            self.dispatcher = Dispatcher(self.store, self.senders, clock=self.clock)
+            self.dispatcher = Dispatcher(
+                self.store, self.senders, clock=self.clock, park_runtime=self.approvals
+            )
             self.sender = asyncio.create_task(self.dispatcher.run(), name="personal-dispatcher")
             if self.timer_loop is not None:
                 self.timer_runner = asyncio.create_task(
@@ -251,6 +312,8 @@ class Service:
             tasks.add(self.query_worker.runner)
         if self.timer_runner is not None:
             tasks.add(self.timer_runner)
+        if self.controls is not None and self.controls.runner is not None:
+            tasks.add(self.controls.runner)
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             try:
@@ -277,6 +340,10 @@ class Service:
 
     async def _close(self) -> None:
         self.accepting = False
+        for worker in (self.worker, self.query_worker):
+            if worker is not None:
+                worker.stop_event.set()
+                worker.wake()
         for ingress in self.ingresses.values():
             ingress.active = False
         errors: list[BaseException] = []
@@ -290,6 +357,8 @@ class Service:
         for task in self.pollers:
             task.cancel()
         await asyncio.gather(*self.pollers, return_exceptions=True)
+        if self.controls is not None:
+            await drain([self.controls.aclose()])
         if self.alwayson is not None:
             self.alwayson.active = False
         if self.timer_loop is not None:
@@ -297,6 +366,8 @@ class Service:
         if self.timer_runner is not None:
             await asyncio.gather(self.timer_runner, return_exceptions=True)
         await drain([w.aclose() for w in (self.worker, self.query_worker) if w is not None])
+        if self.approvals is not None:
+            self.approvals.active = False
         if self.dispatcher is not None:
             self.dispatcher.stop()
         if self.sender is not None:

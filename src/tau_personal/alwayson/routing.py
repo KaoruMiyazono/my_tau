@@ -291,9 +291,12 @@ class RoutingStore:
                 """SELECT id,group_key,text,attempts,channel_instance,route_id
              FROM outbox AS candidate WHERE channel_instance=? AND (? IS NULL OR route_id=?)
              AND status='pending' AND not_before<=?
-             AND (group_key NOT GLOB 'approval:*:request' OR EXISTS(
+             AND ((group_key NOT GLOB 'approval:*:request'
+                   AND group_key NOT GLOB 'approval:*:remind')
+             OR EXISTS(
                SELECT 1 FROM approval_requests a JOIN runs r ON r.id=a.run_id
-               WHERE candidate.group_key='approval:'||a.run_id||':request'
+               WHERE candidate.group_key IN ('approval:'||a.run_id||':request',
+                                            'approval:'||a.run_id||':remind')
                AND candidate.channel_instance=r.origin_instance AND candidate.route_id=r.route_id
                AND a.ready_at IS NOT NULL AND r.status='parked' AND a.expires_at>?)
              ) AND NOT EXISTS(

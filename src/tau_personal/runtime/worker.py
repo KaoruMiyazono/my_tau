@@ -7,12 +7,13 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import cast
+from typing import Literal, cast
 
 from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import EventRow, Route, SessionMode, Source
 from tau_personal.alwayson.store import PlatformStore
 from tau_personal.runtime.alwayson_environment import run_environment
+from tau_personal.runtime.approval_flow import ApprovalFlow
 from tau_personal.runtime.approvals_runtime import ApprovalRuntime
 from tau_personal.runtime.diagnostics import (
     Diagnostic,
@@ -74,7 +75,11 @@ class Worker:
             raise ValueError("Invalid batch wait")
         self.store, self.factory = store, factory
         self.park_runtime = park_runtime
-        if park_runtime is not None and routed_factory is None:
+        if (
+            park_runtime is not None
+            and routed_factory is None
+            and not (query is not None and isinstance(park_runtime, ApprovalFlow))
+        ):
             raise ValueError("Park requires a routed event owner")
         self.routed_factory = routed_factory
         self.active_route = store.default_route
@@ -88,7 +93,7 @@ class Worker:
         self.patrol_host: CodingSessionHost | None = None
         self.active_mode: SessionMode = "main"
         self.active: asyncio.Task[RunResult] | None = None
-        self.active_kind: JobOperation | None = None
+        self.active_kind: JobOperation | Literal["approval"] | None = None
         self.runner: asyncio.Task[None] | None = None
         self.closing = False
         self.failed = False
@@ -104,6 +109,7 @@ class Worker:
         self._run_started = ""
         self._event_source: Source | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._approvals_recovered = False
 
     def start(self) -> None:
         if self.runner is not None or self.closing:
@@ -548,17 +554,62 @@ class Worker:
             raise ValueError("Invalid event operation arguments")
         return Job(first.id, cast(Operation, first.kind), text)
 
-    async def _run_events(self) -> None:
-        if self.park_runtime is not None:
+    async def _approval_host(
+        self, route: Route, mode: SessionMode, native: str
+    ) -> CodingSessionHost:
+        await self._select_route(route)
+        self.active_mode = mode
+        host = self._selected_host()
+        if host is None:
+            host = await self._open_routed(mode, native)
+            if mode == "isolated":
+                self.patrol_host = host
+            else:
+                self.host = host
+        if host.session.session_id != native or host.approvals is not self.park_runtime:
+            raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
+        return host
+
+    async def _approval_step(self, flow: ApprovalFlow) -> RunResult:
+        await flow.step(self._approval_host)
+        return RunResult(True, "", empty_reply=True)
+
+    async def prepare_approvals(self) -> None:
+        if self.park_runtime is not None and not self._approvals_recovered:
             await self.park_runtime.recover()
+            self._approvals_recovered = True
+
+    async def _run_events(self) -> None:
+        await self.prepare_approvals()
         while not self.closing and not self.stop_event.is_set():
             self.wake_event.clear()
+            flow = self.park_runtime
+            if isinstance(flow, ApprovalFlow) and flow.has_work():
+                self.active_kind = "approval"
+                self.active = asyncio.create_task(
+                    self._approval_step(flow), name="personal-approval-work"
+                )
+                try:
+                    await asyncio.shield(self.active)
+                except asyncio.CancelledError:
+                    owner = asyncio.current_task()
+                    if owner is not None and owner.cancelling():
+                        raise
+                finally:
+                    await self._drain_active()
+                    self.active = None
+                    self.active_kind = None
+                    self.active_mode = "main"
+                if self.closing or self.stop_event.is_set():
+                    break
             first = (
                 self.store.claim_routed_event()
                 if self.routed_factory is not None
                 else self.store.claim_next_event()
             )
             if first is None:
+                if isinstance(flow, ApprovalFlow) and flow.has_work():
+                    continue
                 await self._wait(self.stop_event, self.wake_event, 30.0)
                 continue
             events = [first]
@@ -630,7 +681,7 @@ class Worker:
             if self.event_factory is not None:
                 await self._run_events()
             else:
-                while not self.closing:
+                while not self.closing and not self.stop_event.is_set():
                     job = await self.queue.get()
                     try:
                         await self._process_job(job)

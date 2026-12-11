@@ -31,11 +31,15 @@ class TelegramSource:
         chat_id: int,
         workspace: str,
         clock: Callable[[], float] = time.time,
+        approvals: bool = False,
     ) -> None:
-        if any(type(v) is not int or v <= 0 for v in (user_id, chat_id)):
+        if type(approvals) is not bool or any(
+            type(v) is not int or v <= 0 for v in (user_id, chat_id)
+        ):
             raise ValueError("Explicit owner/private chat required")
         self.peer, self.user_id, self.chat_id = peer, user_id, chat_id
         self.workspace = workspace
+        self.approvals = approvals
         self.started_at = int(clock())
         self.username = ""
         self.receiving = True
@@ -46,7 +50,14 @@ class TelegramSource:
         return PreparedSource(
             DEFAULT_INSTANCE,
             "telegram",
-            Principal(str(self.user_id), True, frozenset({"prompt", "local_control"})),
+            Principal(
+                str(self.user_id),
+                True,
+                frozenset(
+                    {"prompt", "local_control"}
+                    | ({"approval_answer", "approval_view"} if self.approvals else set())
+                ),
+            ),
             "legacy-default",
             str(self.chat_id),
             str(self.chat_id),
@@ -75,12 +86,23 @@ class TelegramSource:
             return None
         mid, text = str(message["message_id"]), message["text"]
         kind, page, rejection = "prompt", 1, None
+        natural = re.fullmatch(r"(批准|拒绝) ([0123456789ABCDEFGHJKMNPQRSTVWXYZ]{10})", text)
+        if natural and self.approvals:
+            return VerifiedInbound(mid, "approve" if natural[1] == "批准" else "deny", natural[2])
+        if self.approvals and re.match(r"^(批准|拒绝)(?:\s|$)", text):
+            return VerifiedInbound(mid, "approval_invalid", "")
         if text.startswith("/"):
             name, *args = text.split(maxsplit=1)
             base, sep, suffix = name.partition("@")
             if sep and suffix.casefold() != self.username.casefold():
                 return None
             kind = base[1:].casefold()
+            if kind in {"approve", "deny"} and self.approvals:
+                if len(args) == 1 and re.fullmatch(
+                    r"[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{10}", args[0]
+                ):
+                    return VerifiedInbound(mid, kind, args[0])
+                return VerifiedInbound(mid, "approval_invalid", "")
             if kind == "memory":
                 try:
                     parse_command(args[0] if args else "")

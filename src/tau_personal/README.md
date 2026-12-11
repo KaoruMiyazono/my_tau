@@ -176,9 +176,11 @@ PYTHONPATH=src uv run pytest -q -W error src/tau_personal/tests/test_memory_m5_a
 
 **P4 审批 V3 存储基础已离线完成**，见 [044](dev-notes/044-approval-v3-storage-foundation.md)：空规则、64 KiB 严格 JSON/完整上下文 hash、随机短码、版本 CAS、72h/48h 期限、跨主/巡检唯一槽和分级元数据待办。新增 108 项测试；个人 989 / 全量 UTC 3236 passed、2 skipped。默认不开审批、不拦截现有工具；`runtime.approvals_enabled=false` 兼容，true 明确报“尚未就绪”。可信本地 SDK 仅通过 `approval_access="inspect"` 操作合成/检查状态，未显式 P5 绑定的检查连接不能驱动 Service/Worker/Dispatcher/Timers；未决/unknown 不能按默认关闭模式启动。**P4 该片没有产品 Park、审批卡/答案命令、工具执行、结果回灌或槽释放**；r 取消仍拒绝，后续 SDK Park 进展见下方 P5，产品闭环仍不可用。
 
-**P5 硬 Park 已离线完成（仅显式 SDK binding）**，见 [045](dev-notes/045-native-hard-park-managed-tools.md)：受限托管 profile、最终 executor 后 hook 参数冻结、原子 Park/输入终结/卡片、公开取消并排空、持久 Native 证明后的 ready、同会话屏障与另一会话继续、只读恢复/不确定分支隔离。新增 41 项测试，个人 1030 / 全量 UTC 3277 passed、2 skipped。CLI 审批 true 仍报尚未就绪；没有真实内置可审批业务工具、主人答案、直接 effect、结果回灌或槽释放，完整 Service/期限/查询装配仍待 P6/P7。
+**P5 硬 Park 已离线完成（仅显式 SDK binding）**，见 [045](dev-notes/045-native-hard-park-managed-tools.md)：受限托管 profile、最终 executor 后 hook 参数冻结、原子 Park/输入终结/卡片、公开取消并排空、持久 Native 证明后的 ready、同会话屏障与另一会话继续、只读恢复/不确定分支隔离。新增 41 项测试，个人 1030 / 全量 UTC 3277 passed、2 skipped。该片的 CLI 审批 true 仍报尚未就绪，没有产品答案/effect/结果闭环；后续显式 SDK 进展见 P6，未内置真实业务工具。
 
-**未来获授权启动时会原位升级平台 schema（现为 V3）**，即使主动模式关闭；本轮没有打开真实平台库。仍用 `telegram.sqlite3`/`telegram.lock`、FULL，不擅改 journal_mode；升级后不应运行旧二进制写新库，不提供自动降级/重放。SDK 新通道 API 需显式 `ServiceScope(owner,canonical workspace)`，隐式旧兼容身份不能扩权；已经升级成隐式 scope 的库需另外显式确认 adopt，不从 Bot ID 猜 memory.owner。审批规则/r 仅有本地存储基础，产品审批仍不可启用；D7 默认不自动调用模型解释。未操作真实配置/模型/服务。
+**P6 Answer/Effect/Resume 已离线完成（显式 SDK）**，见 [046](dev-notes/046-approval-answer-effect-and-native-receipts.md)：独立有界主人控制队列、原路由授权/共享入站去重、批准后冻结调用直接执行、started unknown 不重试、结果 event + 公开 Native CustomEntry 回灌、固定状态通知、提醒/过期/r 取消及确认后释放槽。执行与回灌默认零模型，不自动解释。新增 51 项测试，个人 1081 / 全量 UTC 3328 passed、2 skipped。产品 true 仍固定拒绝，P7 完整多通道/共享记忆 Mock 验收未完成；无真实业务工具、真实 Web、未知核对 UI 或费用/外发/运行许可。
+
+**未来获授权启动时会原位升级平台 schema（现为 V3）**，即使主动模式关闭；本轮没有打开真实平台库。仍用 `telegram.sqlite3`/`telegram.lock`、FULL，不擅改 journal_mode；升级后不应运行旧二进制写新库，不提供自动降级/重放。SDK 新通道 API 需显式 `ServiceScope(owner,canonical workspace)`，隐式旧兼容身份不能扩权；已经升级成隐式 scope 的库需另外显式确认 adopt，不从 Bot ID 猜 memory.owner。产品审批仍不可启用，显式 SDK 边界见 P4–P6；D7 默认不自动调用模型解释。未操作真实配置/模型/服务。
 
 `ChannelStore` 增加 `events` / `timers` / `runs` 表与事务接口，兼容旧库，仍由原来的单连接拥有数据库。事件正文只是待处理暂存，终态逻辑清空；这不是磁盘安全擦除或零留存承诺。已开始执行的事件重启不重跑；合批领取不跨命令。状态契约见 [028](dev-notes/028-alwayson-state-foundation.md)。
 

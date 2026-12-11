@@ -126,6 +126,8 @@ def branch_proof(
 
 
 class ApprovalRuntime:
+    answer_commands = False
+
     def __init__(
         self,
         store: PlatformStore,
@@ -296,7 +298,14 @@ class ApprovalRuntime:
                     expires,
                     secrets.token_hex(16),
                 )
-                turn.parked = park(self.repo, context, copied, descriptor.summary(copied), now=now)
+                turn.parked = park(
+                    self.repo,
+                    context,
+                    copied,
+                    descriptor.summary(copied),
+                    now=now,
+                    answer_commands=self.answer_commands,
+                )
                 turn.active = False  # immediately revoke every copied reference to this turn
                 turn.session.cancel()
                 return AgentToolResult(content=[TextContent(text=MARKER)])

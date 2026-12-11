@@ -244,7 +244,7 @@ class AlwaysOnStore(RoutingStore):
             where = " AND conversation_id=? AND source IN ('telegram','timer')" if legacy else ""
             row = self.db.execute(
                 f"SELECT {EVENT_COLUMNS} FROM events WHERE status='pending'{where} "
-                "AND NOT EXISTS(SELECT 1 FROM approval_slots s "
+                "AND source!='approval' AND NOT EXISTS(SELECT 1 FROM approval_slots s "
                 "WHERE s.conversation_id=events.conversation_id) ORDER BY id LIMIT 1",
                 (DEFAULT_CONVERSATION,) if legacy else (),
             ).fetchone()
@@ -494,7 +494,9 @@ class AlwaysOnStore(RoutingStore):
         with self._atomic():
             running = self._running_events()
             rows = self.db.execute(
-                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='claimed'{where}", context_values
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE status='claimed' "
+                f"AND source!='approval'{where}",
+                context_values,
             ).fetchall()
             for raw in rows:
                 event = _event(raw)
