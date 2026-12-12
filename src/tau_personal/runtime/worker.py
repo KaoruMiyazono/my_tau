@@ -55,6 +55,8 @@ class Worker:
         event_factory: EventFactory | None = None,
         routed_factory: RoutedFactory | None = None,
         park_runtime: ApprovalRuntime | None = None,
+        passive: bool = False,
+        on_text: Callable[[Route, int, str], None] | None = None,
         now_fn: Callable[[], datetime] = utc_now,
         wait_fn: WaitFn = wait_any,
         batch_wait: float = 3.0,
@@ -76,6 +78,13 @@ class Worker:
         self.store, self.factory = store, factory
         self.park_runtime = park_runtime
         if (
+            type(passive) is not bool
+            or passive
+            and (routed_factory is None or park_runtime is not None)
+        ):
+            raise ValueError("Passive mode requires a routed owner without approvals")
+        self.passive, self._on_text = passive, on_text
+        if (
             park_runtime is not None
             and routed_factory is None
             and not (query is not None and isinstance(park_runtime, ApprovalFlow))
@@ -94,6 +103,7 @@ class Worker:
         self.active_mode: SessionMode = "main"
         self.active: asyncio.Task[RunResult] | None = None
         self.active_kind: JobOperation | Literal["approval"] | None = None
+        self.active_request_id: int | None = None
         self.runner: asyncio.Task[None] | None = None
         self.closing = False
         self.failed = False
@@ -115,6 +125,16 @@ class Worker:
         if self.runner is not None or self.closing:
             raise RuntimeError("Worker may only be started once")
         try:
+            if self.passive and (
+                self.store.db.execute(
+                    "SELECT 1 FROM timers WHERE status='pending' LIMIT 1"
+                ).fetchone()
+                or self.store.db.execute(
+                    "SELECT 1 FROM events WHERE source IN ('timer','approval') "
+                    "AND status IN ('pending','claimed') LIMIT 1"
+                ).fetchone()
+            ):
+                raise ValueError("Passive mode refuses queued proactive work")
             if self.park_runtime is not None:
                 self.park_runtime.check_start(self.store)
             else:
@@ -324,7 +344,10 @@ class Worker:
                         self.host = host
                     if selected is not None and host.session.session_id != selected:
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.SESSION_TARGET))
-                    if self.routed_factory is not None and not host.settings.alwayson_enabled:
+                    if (
+                        self.routed_factory is not None
+                        and host.settings.alwayson_enabled == self.passive
+                    ):
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.CONDITION))
                     if self.park_runtime is not None and host.approvals is not self.park_runtime:
                         raise SafeFailure(Diagnostic(Stage.STATE, Reason.RESOURCE))
@@ -365,11 +388,23 @@ class Worker:
                 self._remember_session()
             if job.kind not in {"new", "resume"}:
                 self._bind_run()
-            result = await host.execute(
-                cast(Operation, job.kind),
-                target if target is not None else job.text,
-                on_progress=lambda event: self._report(job, event),
-            )
+            if self._on_text is None:
+                result = await host.execute(
+                    cast(Operation, job.kind),
+                    target if target is not None else job.text,
+                    on_progress=lambda event: self._report(job, event),
+                )
+            else:
+                result = await host.execute(
+                    cast(Operation, job.kind),
+                    target if target is not None else job.text,
+                    on_progress=lambda event: self._report(job, event),
+                    on_text=lambda text: (
+                        self._on_text(self.active_route, job.message_id, text)
+                        if self._on_text is not None
+                        else None
+                    ),
+                )
             if job.kind == "resume" and result.ok:
                 return RunResult(True, f"会话 #{job.text}：" + result.text)
             return result
@@ -415,9 +450,23 @@ class Worker:
                 silent,
             )
 
+    def cancel_passive_route(self, route: Route) -> bool:
+        """Request cooperative cancellation of this route only; Worker still owns drain."""
+        if not self.passive:
+            raise ValueError("Passive route control requires passive mode")
+        task = self.active
+        if self.active_route != route or task is None or task.done() or task.cancelling():
+            return False
+        host = self._selected_host()
+        if host is not None:
+            host.cancel()
+        task.cancel()
+        return True
+
     async def _process_job(self, job: Job) -> None:
         """Shared execution/deadline/drain/completion path for all admission modes."""
         self.active_kind = job.kind
+        self.active_request_id = job.message_id
         self._progress_seen.clear()
         self._progress_count = 0
         if self.event_factory is None:
@@ -510,7 +559,7 @@ class Worker:
                 reply += "\n" + self.last_diagnostic.status_text()
             timer_turn = self._event_source == "timer"
             silent = timer_turn and status == "succeeded" and (empty_reply or is_silent(reply))
-            if not timer_turn:
+            if not timer_turn and not self.passive:
                 reply = (
                     f"请求 #{job.message_id} "
                     + ("处理完成" if status == "succeeded" else "未正常完成")
@@ -535,6 +584,7 @@ class Worker:
             await self._drain_active()
             self.active = None
             self.active_kind = None
+            self.active_request_id = None
             self.latest_progress = None
 
     def _event_job(self, events: list[EventRow]) -> Job:
@@ -616,7 +666,11 @@ class Worker:
             admitting = False
             releasing = False
             try:
-                if first.batchable:
+                if self.passive and (
+                    first.source not in {"telegram", "web"} or first.session_mode != "main"
+                ):
+                    raise ValueError("Passive mode refuses generated proactive events")
+                if first.batchable and not self.passive:
                     self.batching = True
                     try:
                         await self._wait(self.stop_event, asyncio.Event(), self.batch_wait)

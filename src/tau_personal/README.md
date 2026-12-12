@@ -16,6 +16,25 @@ Telegram HTTP / authorization / durable requests + delivery
 
 所有新增实现、测试、示例和逐步 devnote 都在 `src/tau_personal/`。不改 `tau_ai`、`tau_agent`、`tau_coding`、根 tests、pyproject 或上游文档。用户目录、真实配置/凭证、旧 session 不属于代码迁移。
 
+## 被动 Web SDK（独立于 Telegram 产品配置）
+
+`runtime.passive_web.PassiveWeb` 复用同一 Service / PlatformStore / 单 Worker 与 Native
+CodingSession；显式 `passive=True` 拒绝 TimerLoop、审批、排程工具和已排队的主动任务。
+`HostSettings(web_read_tools=True)` 只装配 `x21_status` / `x21_trend`，不装配通用
+bash/read/write/edit、外部扩展、skills 或自动 compaction。没有后台巡检、推送或自动记忆。
+这是 source-only SDK；普通 wheel / 原 Telegram TOML 不会自动启用 Web。
+
+HTTP 适配器必须先验证独立 owner 凭据；SDK 本身不是 HTTP 鉴权。
+每个用户新请求须有唯一 key；重复 key 不重建模型请求，Native 独占对话历史。
+SSE 可转发 public `TextDeltaEvent`，不转发 thinking / 工具参数与结果；最终结果覆盖有界增量。
+浏览器断开不取消已受理的执行，不自动重连/重发；固定路由取消仍等待 Native drain。
+平台不会把浏览器收到内容视为已确认，允许用户显式读取已保存结果，不是 exactly-once。
+
+新的健康查询默认关闭，须对该已受理请求显式 `allow_health=True`；模型文本不能授权，
+重复提交不能升级授权，重启不恢复查询许可。**已有 Native 历史中的数据仍会随继续请求发送**；
+需要隔离时新建会话。只读回调仍有宿主权限，不是 OS 沙箱 / DLP / 医疗或生产验收。
+服务关闭在 Native/读取收尾后撤销回调；不拥有采集器。详见 devnote 048。
+
 ## 目录
 
 ```text

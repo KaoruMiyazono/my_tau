@@ -171,12 +171,16 @@ class Service:
         clock: Callable[[], float] = time.time,
         now: Callable[[], datetime] = utc_now,
         multichannel: bool = False,
+        passive: bool = False,
     ) -> None:
         if not sources or not senders:
             raise ValueError("Source and Sender required")
         self.sources, self.senders = tuple(sources), tuple(senders)
         self.bootstrap, self.local_handler = bootstrap, local_handler
         self.clock, self.now, self.multichannel = clock, now, multichannel
+        if type(passive) is not bool:
+            raise ValueError("Invalid passive mode")
+        self.passive = passive
         self.approvals: ApprovalFlow | None = None
         self.controls: ApprovalControls | None = None
         self.store: PlatformStore | None = None
@@ -232,13 +236,25 @@ class Service:
                 )
             ):
                 raise ValueError("Service requires one platform owner and one Agent Worker")
-            if self.multichannel and (
-                self.worker.routed_factory is None
-                or self.alwayson is None
-                or self.alwayson.store is not self.store
-                or not self.alwayson.active
-                or self.timer_loop is None
-                or self.timer_loop._routed is not self.store
+            if self.passive and (
+                not self.worker.passive
+                or self.alwayson is not None
+                or self.timer_loop is not None
+                or self.approvals is not None
+                or self.worker.routed_factory is None
+            ):
+                raise ValueError("Passive service refuses proactive producers")
+            if (
+                self.multichannel
+                and not self.passive
+                and (
+                    self.worker.routed_factory is None
+                    or self.alwayson is None
+                    or self.alwayson.store is not self.store
+                    or not self.alwayson.active
+                    or self.timer_loop is None
+                    or self.timer_loop._routed is not self.store
+                )
             ):
                 raise ValueError("Additional channels require routed Always-On assembly")
             for item in prepared:

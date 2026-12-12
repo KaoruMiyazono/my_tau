@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from tau_agent.events import MessageEndEvent
+from tau_agent.events import MessageEndEvent, MessageUpdateEvent
 from tau_agent.messages import AssistantMessage
 from tau_agent.provider import ModelProvider
+from tau_agent.provider_events import TextDeltaEvent
 from tau_agent.session import JsonlSessionStorage
 from tau_coding.events import CodingSessionEvent
 from tau_coding.extensions.api import NullUiBridge
@@ -45,6 +46,7 @@ from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
 from tau_personal.runtime.timezones import parse_zone
 from tau_personal.runtime.watch_environment import watch_environment
+from tau_personal.runtime.web_environment import WebTools, web_environment
 
 Operation = Literal["prompt", "compact", "new", "resume"]
 
@@ -67,16 +69,35 @@ class HostSettings:
     alwayson_enabled: bool = False
     alwayson_timezone: str | None = None
     memory: MemoryConfig | None = None
+    web_read_tools: bool = False
 
     @property
     def health_mode(self) -> bool:
-        return self.watch_data_root is not None or self.system_prompt_file is not None
+        return (
+            self.web_read_tools
+            or self.watch_data_root is not None
+            or self.system_prompt_file is not None
+        )
 
     @property
     def tau_paths(self) -> TauPaths:
         return TauPaths(home=self.data_dir / "tau", agents_home=self.data_dir / "agents")
 
     def __post_init__(self) -> None:
+        if (
+            type(self.web_read_tools) is not bool
+            or self.web_read_tools
+            and (
+                self.alwayson_enabled
+                or self.skills_enabled
+                or self.extensions_enabled
+                or self.auto_compact_enabled
+                or self.trust_project
+                or self.memory is not None
+                and (self.memory.auto_recall or self.memory.consolidation_enabled)
+            )
+        ):
+            raise ValueError("Invalid passive Web profile")
         if type(self.alwayson_enabled) is not bool:
             raise ValueError("Invalid always-on switch")
         if self.alwayson_timezone is not None:
@@ -132,11 +153,19 @@ class CodingSessionHost:
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
         approvals: ApprovalRuntime | None = None,
+        web_tools: WebTools | None = None,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
         self.alwayson = alwayson if settings.alwayson_enabled else None
         self.approvals = approvals
+        if (
+            settings.web_read_tools != (web_tools is not None)
+            or web_tools is not None
+            and not web_tools.active
+        ):
+            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
+        self.web_tools = web_tools
         if approvals is not None:
             approvals.validate_settings(settings)
             if self.alwayson is None or self.alwayson.store is not approvals.store:
@@ -188,6 +217,7 @@ class CodingSessionHost:
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
         approvals: ApprovalRuntime | None = None,
+        web_tools: WebTools | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
@@ -200,6 +230,7 @@ class CodingSessionHost:
             consolidator=consolidator,
             allow_consolidation=allow_consolidation,
             approvals=approvals,
+            web_tools=web_tools,
         )
         try:
             if host.memory is not None:
@@ -213,9 +244,10 @@ class CodingSessionHost:
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
-        custom_prompt = load_health_prompt(
-            settings.system_prompt_file, watch_root=settings.watch_data_root
-        )
+        prompt_file = settings.system_prompt_file
+        if prompt_file is None and settings.web_read_tools:
+            prompt_file = Path(__file__).parents[1] / "prompts" / "web_agent.md"
+        custom_prompt = load_health_prompt(prompt_file, watch_root=settings.watch_data_root)
         archived = False
         if session_id is not None:
             record = self.manager.get_session(session_id, cwd=settings.cwd)
@@ -260,7 +292,11 @@ class CodingSessionHost:
             context_windows={settings.model: settings.context_window_tokens},
             max_retries=0,
         )
-        health_extension = Path(__file__).parents[1] / "extensions" / "watch_tools.py"
+        health_extension = (
+            Path(__file__).parents[1]
+            / "extensions"
+            / ("web_tools.py" if settings.web_read_tools else "watch_tools.py")
+        )
         managed = [health_extension] if settings.health_mode else []
         if settings.alwayson_enabled:
             managed.append(Path(__file__).parents[1] / "extensions" / "alwayson_tools.py")
@@ -269,7 +305,11 @@ class CodingSessionHost:
         if self.approvals is not None:
             managed.append(Path(__file__).parents[1] / "extensions" / "approvals_tools.py")
         extra_paths = tuple(dict.fromkeys((*managed, *settings.extension_paths)))
-        allowed = {"watch_status", "health_summary"}
+        allowed = (
+            {"x21_status", "x21_trend"}
+            if settings.web_read_tools
+            else {"watch_status", "health_summary"}
+        )
         if settings.alwayson_enabled:
             allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
         if settings.memory is not None:
@@ -383,6 +423,7 @@ class CodingSessionHost:
             binding_environment(self.alwayson),
             memory_environment(memory_binding),
             approval_environment(self.approvals),
+            web_environment(self.web_tools),
         ):
             if self.settings.health_mode:
                 async with watch_environment(self.settings.watch_data_root):
@@ -407,9 +448,12 @@ class CodingSessionHost:
         text: str = "",
         *,
         on_progress: Callable[[Progress], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> RunResult:
         if self.approvals is None:
-            return await self._execute_native(operation, text, on_progress=on_progress)
+            return await self._execute_native(
+                operation, text, on_progress=on_progress, on_text=on_text
+            )
         assert self.alwayson is not None
         if self.session.resource_diagnostics or any(
             tool.parameters != self.approvals.registry.tool(tool.name).parameters
@@ -428,7 +472,9 @@ class CodingSessionHost:
             return RunResult(False, "请先解决当前会话的主人审批；未切换或调用模型。")
         with self.approvals.turn(self.session, self.alwayson) as turn:
             try:
-                result = await self._execute_native(operation, text, on_progress=on_progress)
+                result = await self._execute_native(
+                    operation, text, on_progress=on_progress, on_text=on_text
+                )
             except BaseException:
                 outcome = await self.approvals.settle_drained(turn)
                 if outcome is not None:
@@ -443,6 +489,7 @@ class CodingSessionHost:
         text: str = "",
         *,
         on_progress: Callable[[Progress], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> RunResult:
         if self._closed or self._lock.locked():
             raise RuntimeError("CodingSession owner is closed or busy")
@@ -511,6 +558,12 @@ class CodingSessionHost:
                 ):
                     async with aclosing(events) as stream:
                         async for event in stream:
+                            if (
+                                on_text is not None
+                                and isinstance(event, MessageUpdateEvent)
+                                and isinstance(event.assistant_message_event, TextDeltaEvent)
+                            ):
+                                on_text(event.assistant_message_event.delta)
                             progress = native_progress(event)
                             if on_progress is not None and progress is not None:
                                 on_progress(progress)
