@@ -624,3 +624,145 @@ def test_fleet_sidebar_updates_and_is_cleaned_up(
         assert bridge.removed
 
     asyncio.run(run())
+
+
+def test_child_base_thinking_level_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from tau_coding.provider_config import OpenAICompatibleProviderConfig, ProviderSettings
+
+    async def run() -> None:
+        parent = await _parent(tmp_path)
+        try:
+            ext = _latest_extension_module()
+            paths = TauPaths(home=tmp_path / "tau", agents_home=tmp_path / "agents-home")
+            fake_settings = ProviderSettings(
+                default_provider="ustc",
+                providers=(
+                    OpenAICompatibleProviderConfig(
+                        name="ustc",
+                        base_url="https://ustc.example/v1",
+                        default_model="deepseek-flash",
+                        models=("deepseek-flash",),
+                        thinking_levels=None,
+                    ),
+                    OpenAICompatibleProviderConfig(
+                        name="openai-codex",
+                        base_url="https://codex.example/v1",
+                        default_model="gpt-5.6-sol",
+                        models=("gpt-5.6-sol",),
+                        thinking_levels=("low", "medium", "high"),
+                    ),
+                ),
+            )
+            monkeypatch.setattr(ext, "load_provider_settings", lambda _paths: fake_settings)
+
+            def _ctx(provider_name: str, model: str, thinking_level: str | None) -> SimpleNamespace:
+                return SimpleNamespace(
+                    paths=paths,
+                    cwd=tmp_path / "workspace",
+                    provider_name=provider_name,
+                    model=model,
+                    inference_provider=None,
+                    inference_provider_mode="automatic",
+                    thinking_level=thinking_level,
+                    project_trusted=False,
+                )
+
+            # 1. Parent thinking_level=None -> child gets None
+            cfg_none = ext._child_base(_ctx("ustc", "deepseek-flash", None))
+            assert cfg_none.thinking_level_override is None
+
+            # 2. Model has no thinking_levels -> even non-None parent level maps to None
+            cfg_no_think = ext._child_base(_ctx("ustc", "deepseek-flash", "medium"))
+            assert cfg_no_think.thinking_level_override is None
+
+            # 3. Model supports parent thinking level -> inherited verbatim
+            cfg_high = ext._child_base(_ctx("openai-codex", "gpt-5.6-sol", "high"))
+            assert cfg_high.thinking_level_override == "high"
+
+            # 4. Parent level unsupported by target model -> falls back to None
+            cfg_xhigh = ext._child_base(_ctx("openai-codex", "gpt-5.6-sol", "xhigh"))
+            assert cfg_xhigh.thinking_level_override is None
+        finally:
+            await parent.aclose()
+
+    asyncio.run(run())
+
+
+def test_async_subagent_non_thinking_model_and_error_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tau_coding.provider_config import (
+        OpenAICompatibleProviderConfig,
+        ProviderConfigError,
+        ProviderSettings,
+    )
+
+    async def run() -> None:
+        cwd = tmp_path / "workspace"
+        cwd.mkdir(exist_ok=True)
+        paths = TauPaths(home=tmp_path / "tau", agents_home=tmp_path / "agents-home")
+        fake_settings = ProviderSettings(
+            default_provider="ustc",
+            providers=(
+                OpenAICompatibleProviderConfig(
+                    name="ustc",
+                    base_url="https://ustc.example/v1",
+                    default_model="deepseek-flash",
+                    models=("deepseek-flash",),
+                    thinking_levels=None,
+                ),
+            ),
+        )
+        parent = await CodingSession.load(
+            CodingSessionConfig(
+                cwd=cwd,
+                resource_paths=TauResourcePaths(root=paths.home, paths=paths),
+                storage=InMemorySessionStorage(),
+                provider=FakeProvider([]),
+                provider_settings=fake_settings,
+                provider_name="ustc",
+                model="deepseek-flash",
+                extension_paths=(EXTENSION,),
+                extensions_enabled=False,
+                trust_override="decline",
+            )
+        )
+        seen_overrides: list[str | None] = []
+
+        async def ok_child(config: CodingSessionConfig, task: str) -> tuple[str, str]:
+            del task
+            seen_overrides.append(config.thinking_level_override)
+            return "completed", "done"
+
+        async def fail_child(config: CodingSessionConfig, task: str) -> tuple[str, str]:
+            del config, task
+            raise ProviderConfigError("Missing API key for ustc")
+
+        try:
+            ext = _latest_extension_module()
+            monkeypatch.setattr(ext, "load_provider_settings", lambda _paths: fake_settings)
+            monkeypatch.setattr(ext, "_run_child", ok_child)
+            await parent.emit_pending_session_start()
+
+            launched = await _tool(parent).execute(
+                "bg", {"agent": "scout", "task": "check repo", "async": True}
+            )
+            run_id = launched.details["runs"][0]["id"]  # type: ignore[index]
+            waited = await asyncio.wait_for(
+                _tool(parent, "subagent_wait").execute("wait", {"id": run_id}), timeout=5
+            )
+            assert "completed" in waited.text
+            assert seen_overrides == [None]
+
+            # ProviderConfigError preserves original exception message
+            monkeypatch.setattr(ext, "_run_child", fail_child)
+            err_res = await _tool(parent).execute("fg", {"agent": "scout", "task": "fail"})
+            assert "Missing API key for ustc" in err_res.text
+        finally:
+            await parent.aclose()
+
+    asyncio.run(run())

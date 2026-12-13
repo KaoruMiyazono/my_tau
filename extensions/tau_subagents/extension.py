@@ -21,10 +21,15 @@ from tau_coding.extensions import (
     ExtensionCommandContext,
     ExtensionContext,
 )
-from tau_coding.provider_config import ProviderConfigError, load_provider_settings
+from tau_coding.provider_config import (
+    ProviderConfigError,
+    ProviderSettings,
+    load_provider_settings,
+    provider_thinking_levels,
+)
 from tau_coding.resources import TauResourcePaths
 from tau_coding.session import CodingSession, CodingSessionConfig
-from tau_coding.thinking import normalize_thinking_level
+from tau_coding.thinking import ThinkingLevel, normalize_thinking_level
 
 from .agents import AgentProfile, describe_profiles, load_profiles
 from .checkpoints import MAX_HISTORY_BYTES, CheckpointStore
@@ -174,11 +179,36 @@ async def _run_child(config: CodingSessionConfig, task: str) -> Outcome:
         await child.aclose()
 
 
+def _resolve_child_thinking_level(
+    raw_thinking: str | None,
+    provider_settings: ProviderSettings,
+    provider_name: str,
+    model: str,
+) -> ThinkingLevel | None:
+    """Resolve an inherited thinking level only when the child model supports it."""
+    if raw_thinking is None or not raw_thinking.strip():
+        return None
+    level = normalize_thinking_level(raw_thinking)
+    provider = next((p for p in provider_settings.providers if p.name == provider_name), None)
+    if provider is not None:
+        levels = provider_thinking_levels(provider, model=model)
+        if not levels or level not in levels:
+            return None
+    return level
+
+
 def _child_base(context: ExtensionContext) -> CodingSessionConfig:
     paths = context.paths
+    provider_settings = load_provider_settings(paths)
+    thinking_level_override = _resolve_child_thinking_level(
+        context.thinking_level,
+        provider_settings,
+        context.provider_name,
+        context.model,
+    )
     return CodingSessionConfig(
         provider=None,
-        provider_settings=load_provider_settings(paths),
+        provider_settings=provider_settings,
         provider_name=context.provider_name,
         requested_provider=context.provider_name,
         model=context.model,
@@ -187,7 +217,7 @@ def _child_base(context: ExtensionContext) -> CodingSessionConfig:
         inference_provider_mode="fixed"
         if context.inference_provider_mode == "fixed"
         else "automatic",
-        thinking_level_override=normalize_thinking_level(context.thinking_level),
+        thinking_level_override=thinking_level_override,
         cwd=context.cwd,
         storage=InMemorySessionStorage(),
         resource_paths=TauResourcePaths(
@@ -278,10 +308,9 @@ def setup(tau: ExtensionAPI) -> None:
                     return await _run_child(config, task)
             except TimeoutError:
                 return "timeout", f"Child exceeded {TASK_TIMEOUT} seconds."
-            except ProviderConfigError:
+            except ProviderConfigError as exc:
                 return "error", (
-                    f"Child could not initialize {base.provider_name}:{base.model}. "
-                    "Check that this provider and model can load without filesystem extensions."
+                    f"Child could not initialize {base.provider_name}:{base.model}: {exc}"
                 )
             except Exception as exc:
                 return "error", f"Child execution failed ({type(exc).__name__})."
