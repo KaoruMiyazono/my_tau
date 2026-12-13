@@ -867,6 +867,26 @@ See [`examples/extensions/`](https://github.com/huggingface/tau/tree/main/exampl
 - **`sidebar_status.py`** — adds and updates a host-framed sidebar section.
 - **`prompt_section.py`** — appends a labeled multi-line system-prompt section.
 
+This checkout also contains a subagent extension based on
+[nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents). It runs
+isolated, in-memory child conversations for read-only tasks and can run
+independent tasks in parallel:
+
+```bash
+uv run tau -e extensions/tau_subagents
+```
+
+Use `/subagents` to list the profiles, then ask Tau to delegate a self-contained
+task to `scout`, `reviewer`, or `oracle`. Child sessions do not inherit the
+parent transcript or its extension tools and hooks. Ask for a background run
+to get a run ID immediately; `subagent_status`, `subagent_wait`, and
+`subagent_stop` manage those IDs. Background execution stops on reload,
+session replacement, or exit. Indexed parent sessions retain local checkpoints
+so `subagent_resume` can continue a child after reopening the original parent.
+Use `/subagent-runs` or the TUI sidebar to inspect the fleet. For multi-step
+work, `subagent_workflow` runs declarative stages in order, parallelizing
+independent tasks inside each stage.
+
 A larger, real-world extension lives in its own repository:
 [rian-dolphin/tau-subagents](https://github.com/rian-dolphin/tau-subagents)
 ports [pi-subagents](https://github.com/tintinweb/pi-subagents) — an `agent`
