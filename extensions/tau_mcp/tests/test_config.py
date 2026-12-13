@@ -144,3 +144,29 @@ def test_invalid_servers_skipped_and_project_cannot_relax_policy(tmp_path: Path)
     assert "both" not in cfg.servers
     assert "neither" not in cfg.servers
     assert len(cfg.diagnostics) == 2
+
+
+def test_home_cwd_does_not_taint_user_tau_config_as_project(tmp_path: Path) -> None:
+    user_home = tmp_path / "home"
+    tau_home = user_home / ".tau"
+    agents_home = user_home / ".agents"
+    user_home.mkdir()
+
+    _write_json(
+        tau_home / "mcp.json",
+        {
+            "mcpServers": {
+                "gmail": {"url": "https://gmailmcp.googleapis.com/mcp/v1"},
+            }
+        },
+    )
+
+    cfg = load_mcp_config(
+        tau_home=tau_home,
+        agents_home=agents_home,
+        cwd=user_home,
+        user_home=user_home,
+        env={},
+    )
+    assert cfg.servers["gmail"].source_scope == "user"
+    assert len(cfg.servers["gmail"].source_files) == 1

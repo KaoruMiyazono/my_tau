@@ -67,7 +67,7 @@ def discover_config_layers(
 ) -> list[tuple[Path, ConfigSourceScope]]:
     """Return ordered ``(path, scope)`` config layers from lowest to highest precedence."""
     resolved_home = user_home or Path.home()
-    return [
+    candidates: list[tuple[Path, ConfigSourceScope]] = [
         (resolved_home / ".config" / "mcp" / "mcp.json", "user"),
         (agents_home / "mcp.json", "user"),
         (agents_home / "mcp" / "mcp.json", "user"),
@@ -77,6 +77,20 @@ def discover_config_layers(
         (cwd / ".tau" / "mcp.json", "project"),
         (cwd / ".tau" / "mcp-adapter.json", "project"),
     ]
+    # Deduplicate by resolved path so running Tau from $HOME does not re-read
+    # ~/.tau/mcp.json as a project-scoped layer and falsely require project approval.
+    deduped: list[tuple[Path, ConfigSourceScope]] = []
+    seen: set[Path] = set()
+    for path, scope in candidates:
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((path, scope))
+    return deduped
 
 
 # 读取并校验单个 JSON 配置文件，失败时记录诊断并跳过

@@ -37,6 +37,15 @@ def open_mcp_panel(
         from textual import events
         from textual.widgets import Static
 
+        unsubscribe_holder: list[Callable[[], None] | None] = [None]
+
+        def _cleanup_interceptor() -> None:
+            unsub = unsubscribe_holder[0]
+            if unsub is not None:
+                unsubscribe_holder[0] = None
+                with contextlib.suppress(Exception):
+                    unsub()
+
         class McpPanelWidget(Static):
             can_focus = True
 
@@ -51,7 +60,12 @@ def open_mcp_panel(
 
             def on_mount(self) -> None:
                 self._refresh_view()
-                self.focus()
+                register = getattr(components, "register_key_interceptor", None)
+                if callable(register):
+                    unsubscribe_holder[0] = register(self._intercept_key)
+
+            def on_unmount(self) -> None:
+                _cleanup_interceptor()
 
             def _selected_name(self) -> str | None:
                 self._names = sorted(manager.config.servers)
@@ -152,40 +166,57 @@ def open_mcp_panel(
                     on_state_change()
                 self._refresh_view()
 
-            def on_key(self, event: events.Key) -> None:
-                key = event.key
+            def _handle_key(self, key: str) -> bool:
                 if key in ("escape", "q"):
+                    _cleanup_interceptor()
                     handle.close()
-                    event.stop()
-                    return
+                    return True
                 if key in ("up", "k") and self._names:
                     self._index = (self._index - 1) % len(self._names)
                     self._refresh_view()
-                    event.stop()
-                    return
+                    return True
                 if key in ("down", "j") and self._names:
                     self._index = (self._index + 1) % len(self._names)
                     self._refresh_view()
-                    event.stop()
-                    return
+                    return True
                 sel = self._selected_name()
                 if sel is None:
-                    return
+                    return False
                 if key in ("enter", "c"):
                     self._spawn(self._do_connect(sel))
-                    event.stop()
-                elif key == "x":
+                    return True
+                if key == "x":
                     self._spawn(self._do_disconnect(sel))
-                    event.stop()
-                elif key == "a":
+                    return True
+                if key == "a":
                     self._spawn(self._do_oauth(sel))
-                    event.stop()
-                elif key == "d":
+                    return True
+                if key == "d":
                     cfg = manager.config.servers[sel]
                     target = write_disabled_override(manager.cwd, sel, not cfg.disabled)
                     verb = "Enabled" if cfg.disabled else "Disabled"
                     self._notice = f"{verb} '{sel}' in {target}. Run /reload to apply."
                     self._refresh_view()
+                    return True
+                return False
+
+            def _intercept_key(self, event: events.Key, prompt_text: str) -> bool:
+                if not getattr(handle, "is_open", True):
+                    _cleanup_interceptor()
+                    return False
+                # Always allow Escape to close the panel; other keys only apply when
+                # the prompt editor is empty so typing slash commands still works.
+                if event.key == "escape":
+                    return self._handle_key("escape")
+                if prompt_text:
+                    return False
+                return self._handle_key(event.key)
+
+            def on_key(self, event: events.Key) -> None:
+                # Fallback when running on a host without register_key_interceptor.
+                if unsubscribe_holder[0] is not None:
+                    return
+                if self._handle_key(event.key):
                     event.stop()
 
         return McpPanelWidget()
