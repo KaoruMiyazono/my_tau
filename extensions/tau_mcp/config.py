@@ -15,6 +15,7 @@ from .types import (
     ConfigSourceScope,
     LifecycleMode,
     McpConfig,
+    OAuthConfig,
     ProjectServerPolicy,
     ServerConfig,
     ToolPrefixMode,
@@ -22,16 +23,18 @@ from .types import (
 )
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-_CREDENTIAL_FIELDS = frozenset({"headers", "bearerToken", "bearerTokenEnv", "auth"})
+_CREDENTIAL_FIELDS = frozenset({"headers", "bearerToken", "bearerTokenEnv", "auth", "oauth"})
 _VALID_LIFECYCLES: frozenset[str] = frozenset({"lazy", "lazy-keep-alive", "eager", "keep-alive"})
 _VALID_TRANSPORTS: frozenset[str] = frozenset({"stdio", "streamable-http", "sse"})
 _VALID_PREFIXES: frozenset[str] = frozenset({"server", "none", "short"})
 _VALID_PROJECT_POLICIES: frozenset[str] = frozenset({"ask", "allow"})
 
 
+# 将字符串中的 ${VAR} 和 ${VAR:-default} 占位符替换为环境变量值
 def interpolate_env(value: str, env: Mapping[str, str]) -> str:
     """Expand ``${VAR}`` and ``${VAR:-default}`` placeholders against ``env``."""
 
+    # 正则匹配回调：按环境变量或默认值替换单个占位符
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default = match.group(2)
@@ -44,6 +47,7 @@ def interpolate_env(value: str, env: Mapping[str, str]) -> str:
     return _ENV_VAR_RE.sub(_replace, value)
 
 
+# 将路径开头的 ~/ 展开为用户主目录，保留普通命令名不变
 def expand_home_path(value: str, home_dir: Path) -> str:
     """Expand a leading ``~/`` to ``home_dir`` while leaving bare commands untouched."""
     if value == "~":
@@ -53,6 +57,7 @@ def expand_home_path(value: str, home_dir: Path) -> str:
     return value
 
 
+# 按从低到高优先级返回 8 层 MCP 配置文件路径及其作用域
 def discover_config_layers(
     *,
     tau_home: Path,
@@ -74,6 +79,7 @@ def discover_config_layers(
     ]
 
 
+# 读取并校验单个 JSON 配置文件，失败时记录诊断并跳过
 def _read_json_object(path: Path, diagnostics: list[str]) -> dict[str, Any] | None:
     if not path.is_file():
         return None
@@ -88,18 +94,21 @@ def _read_json_object(path: Path, diagnostics: list[str]) -> dict[str, Any] | No
     return raw
 
 
+# 从原始配置值中提取非空字符串元组
 def _parse_string_tuple(raw: Any) -> tuple[str, ...]:
     if not isinstance(raw, list):
         return ()
     return tuple(str(item) for item in raw if isinstance(item, str) and item.strip())
 
 
+# 从原始配置值中提取键值均为字符串的字典
 def _parse_string_dict(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and v is not None}
 
 
+# 解析 searchKeywords 配置，将工具名/通配符映射到关键词元组
 def _parse_search_keywords(raw: Any) -> dict[str, tuple[str, ...]]:
     if not isinstance(raw, dict):
         return {}
@@ -118,6 +127,7 @@ def _parse_search_keywords(raw: Any) -> dict[str, tuple[str, ...]]:
     return result
 
 
+# 按字段合并同一服务器的多层配置，URL 变更时自动剥离继承的凭证字段
 def _merge_server_raw(
     existing: dict[str, Any] | None,
     incoming: dict[str, Any],
@@ -164,6 +174,7 @@ def _merge_server_raw(
     return merged
 
 
+# 将合并后的原始字典规范化校验为强类型的 ServerConfig 对象
 def _build_server_config(
     name: str,
     raw: Mapping[str, Any],
@@ -253,6 +264,38 @@ def _build_server_config(
     if bearer_token and not any(k.lower() == "authorization" for k in headers):
         headers["Authorization"] = f"Bearer {bearer_token}"
 
+    oauth: OAuthConfig | None = None
+    raw_oauth = raw.get("oauth")
+    raw_auth = raw.get("auth")
+    if raw_oauth is True or raw_auth == "oauth":
+        oauth = OAuthConfig(enabled=True)
+    elif isinstance(raw_oauth, dict):
+        oauth = OAuthConfig(
+            enabled=raw_oauth.get("enabled", True) is not False,
+            client_id=(
+                interpolate_env(raw_oauth["clientId"], env)
+                if isinstance(raw_oauth.get("clientId"), str) and raw_oauth["clientId"].strip()
+                else None
+            ),
+            client_secret=(
+                interpolate_env(raw_oauth["clientSecret"], env)
+                if isinstance(raw_oauth.get("clientSecret"), str)
+                and raw_oauth["clientSecret"].strip()
+                else None
+            ),
+            scope=(
+                raw_oauth["scope"].strip()
+                if isinstance(raw_oauth.get("scope"), str) and raw_oauth["scope"].strip()
+                else None
+            ),
+            redirect_uri=(
+                raw_oauth["redirectUri"].strip()
+                if isinstance(raw_oauth.get("redirectUri"), str)
+                and raw_oauth["redirectUri"].strip()
+                else None
+            ),
+        )
+
     lifecycle_raw = raw.get("lifecycle", "lazy")
     lifecycle: LifecycleMode = "lazy"
     if isinstance(lifecycle_raw, str) and lifecycle_raw in _VALID_LIFECYCLES:
@@ -305,6 +348,7 @@ def _build_server_config(
         headers=headers,
         bearer_token=bearer_token,
         bearer_token_env=bearer_token_env,
+        oauth=oauth,
         description=desc_str,
         lifecycle=lifecycle,
         idle_timeout_minutes=idle_timeout,
@@ -321,6 +365,7 @@ def _build_server_config(
     )
 
 
+# 加载并合并所有用户级与项目级 MCP 配置层，返回最终 McpConfig
 def load_mcp_config(
     *,
     tau_home: Path,
@@ -354,6 +399,7 @@ def load_mcp_config(
     output_guard_max_chars = 24_000
     project_servers: ProjectServerPolicy = "ask"
     global_direct_tools = False
+    auto_auth = False
 
     for path, scope in layers:
         data = _read_json_object(path, diagnostics)
@@ -380,6 +426,8 @@ def load_mcp_config(
                 output_guard_max_chars = max_chars
             if isinstance(raw_settings.get("directTools"), bool):
                 global_direct_tools = raw_settings["directTools"]
+            if isinstance(raw_settings.get("autoAuth"), bool):
+                auto_auth = raw_settings["autoAuth"]
             # Project files cannot relax project_servers trust policy.
             if (
                 scope == "user"
@@ -433,6 +481,7 @@ def load_mcp_config(
         output_guard_max_chars=output_guard_max_chars,
         project_servers=project_servers,
         direct_tools=global_direct_tools,
+        auto_auth=auto_auth,
     )
     return McpConfig(
         settings=settings,

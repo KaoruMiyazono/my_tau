@@ -117,7 +117,7 @@ def test_proxy_connect_search_describe_call_and_shutdown(tmp_path: Path) -> None
             return sess
 
         config = McpConfig(
-            settings=AdapterSettings(output_guard_max_chars=200),
+            settings=AdapterSettings(output_guard_max_chars=400),
             servers={
                 "docs": ServerConfig(name="docs", command="fake-docs", source_scope="user"),
             },
@@ -131,18 +131,24 @@ def test_proxy_connect_search_describe_call_and_shutdown(tmp_path: Path) -> None
         assert "docs: idle" in status_res.text
         assert len(sessions) == 0
 
-        # 2. Connect discovers tools and persists cache
+        # 2. Connect discovers tools and persists cache (also notes instructions availability)
         conn_res = await tool.execute("c2", {"connect": "docs"})
         assert "1 tools cached" in conn_res.text
+        assert "Server instructions available" in conn_res.text
         assert (tmp_path / "mcp-cache.json").is_file()
 
-        # 3. Search & describe work from catalog
+        # 3. Search & describe work from catalog; first describe injects instructions once
         search_res = await tool.execute("c3", {"search": "documentation"})
         assert "docs_search-docs(q)" in search_res.text
 
         desc_res = await tool.execute("c4", {"describe": "docs_search_docs"})
         assert "Hints: read-only" in desc_res.text
         assert '"q"' in desc_res.text
+        assert "Server Instructions:" in desc_res.text
+        assert "Fake MCP instructions." in desc_res.text
+
+        desc_res_repeat = await tool.execute("c4b", {"describe": "docs_search_docs"})
+        assert "Server Instructions:" not in desc_res_repeat.text
 
         # 4. Call with JSON string args and progress callback
         progress_updates: list[str] = []

@@ -24,6 +24,7 @@ class _RetryState:
 class McpLifecycleManager:
     """Runs periodic idle-shutdown checks and keep-alive reconnection with backoff."""
 
+    # 初始化生命周期管理器与指数退避重试参数
     def __init__(
         self,
         manager: McpServerManager,
@@ -43,16 +44,19 @@ class McpLifecycleManager:
         self._task: asyncio.Task[None] | None = None
         self._stopped = False
 
+    # 标记 lazy-keep-alive 服务器已被首次使用，后续进入常驻保活集合
     def mark_activated(self, server_name: str) -> None:
         """Record that a ``lazy-keep-alive`` server has been used and should stay resident."""
         cfg = self._manager.config.servers.get(server_name)
         if cfg is not None and cfg.lifecycle == "lazy-keep-alive":
             self._activated_lazy_keep_alive.add(server_name)
 
+    # 连接恢复或手动重连后清空该服务器的退避计数
     def reset_backoff(self, server_name: str) -> None:
         """Clear reconnect backoff after a manual connect or successful recovery."""
         self._retry_states.pop(server_name, None)
 
+    # 查询距离下次允许重连还剩多少秒，若立即可连则返回 None
     def next_retry_delay(self, server_name: str) -> float | None:
         """Return remaining backoff seconds for ``server_name``, or ``None`` if ready."""
         state = self._retry_states.get(server_name)
@@ -61,6 +65,7 @@ class McpLifecycleManager:
         remaining = state.next_attempt_at - time.monotonic()
         return max(0.0, remaining)
 
+    # 判断该服务器当前是否属于需要后台保活重连的对象
     def _should_keep_alive(self, server_name: str) -> bool:
         cfg = self._manager.config.servers.get(server_name)
         if cfg is None or self._manager.is_server_blocked(cfg) is not None:
@@ -69,6 +74,7 @@ class McpLifecycleManager:
             return True
         return cfg.lifecycle == "lazy-keep-alive" and server_name in self._activated_lazy_keep_alive
 
+    # 执行单轮巡检：重连断开的保活服务器并回收超时的空闲懒连接
     async def run_once(self) -> tuple[list[str], list[str]]:
         """Execute one convergence pass: reconnect keep-alive servers and reap idle lazy ones.
 
@@ -110,6 +116,7 @@ class McpLifecycleManager:
                 self._on_state_change()
         return reconnected, idle_closed
 
+    # 后台周期性巡检主循环（默认每 30 秒运行一次）
     async def _loop(self) -> None:
         while not self._stopped:
             await asyncio.sleep(self._interval_seconds)
@@ -118,6 +125,7 @@ class McpLifecycleManager:
             with contextlib.suppress(Exception):
                 await self.run_once()
 
+    # 在当前事件循环上启动后台生命周期巡检任务
     def start(self) -> None:
         """Start the periodic background lifecycle task on the running event loop."""
         if self._task is not None and not self._task.done():
@@ -125,6 +133,7 @@ class McpLifecycleManager:
         self._stopped = False
         self._task = asyncio.get_running_loop().create_task(self._loop())
 
+    # 取消并等待后台生命周期巡检任务干净退出
     async def stop(self) -> None:
         """Stop the background lifecycle task cleanly."""
         self._stopped = True

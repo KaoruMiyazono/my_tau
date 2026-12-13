@@ -16,6 +16,8 @@ from typing import Any, Protocol
 from tau_agent.types import JSONValue
 
 from .cache import MetadataCache, compute_server_hash
+from .elicitation import InputFn, SelectFn, build_roots_result, handle_elicitation_request
+from .oauth import SecretBackend, build_oauth_provider, logout_server_oauth, server_uses_oauth
 from .trust import (
     ConfirmFn,
     ProjectTrustStore,
@@ -23,6 +25,8 @@ from .trust import (
     ensure_tool_call_approved,
 )
 from .types import (
+    CachedPrompt,
+    CachedPromptArgument,
     CachedResource,
     CachedTool,
     McpConfig,
@@ -41,6 +45,7 @@ class McpSessionLike(Protocol):
 
     async def list_tools(self, *, params: Any = None) -> Any: ...
 
+    # 懒连接、执行工具级审批并在 active_calls 保护下调用远程 MCP 工具
     async def call_tool(
         self,
         name: str,
@@ -65,9 +70,11 @@ class LiveConnection:
     instructions: str | None = None
     tools: tuple[CachedTool, ...] = ()
     resources: tuple[CachedResource, ...] = ()
+    prompts: tuple[CachedPrompt, ...] = ()
     active_calls: int = 0
 
 
+# 判断工具名或原始名是否命中任意通配符模式
 def _matches_any_pattern(name: str, original_name: str, patterns: tuple[str, ...]) -> bool:
     for pattern in patterns:
         if (
@@ -79,6 +86,7 @@ def _matches_any_pattern(name: str, original_name: str, patterns: tuple[str, ...
     return False
 
 
+# 按服务器配置的 includeTools 与 excludeTools 规则过滤工具列表
 def _filter_tools(tools: list[CachedTool], server: ServerConfig) -> tuple[CachedTool, ...]:
     filtered = tools
     if server.include_tools:
@@ -96,6 +104,7 @@ def _filter_tools(tools: list[CachedTool], server: ServerConfig) -> tuple[Cached
     return tuple(filtered)
 
 
+# 从 MCP SDK 原始工具对象中提取只读/破坏性/幂等等提示注解
 def _extract_annotations(raw_tool: Any) -> ToolAnnotations | None:
     ann = getattr(raw_tool, "annotations", None)
     if ann is None:
@@ -122,9 +131,14 @@ def _extract_annotations(raw_tool: Any) -> ToolAnnotations | None:
     )
 
 
+# 默认会话工厂：基于官方 mcp SDK 建立 stdio / HTTP / SSE 连接（含 Roots/Elicitation/OAuth）
 async def _default_session_factory(
     server: ServerConfig,
     exit_stack: AsyncExitStack,
+    *,
+    list_roots_callback: Any = None,
+    elicitation_callback: Any = None,
+    oauth_auth: Any = None,
 ) -> McpSessionLike:
     """Create a live ``mcp.ClientSession`` for ``stdio``, ``streamable-http``, or ``sse``."""
     try:
@@ -158,9 +172,12 @@ async def _default_session_factory(
         from mcp.shared._httpx_utils import create_mcp_http_client
 
         http_client = None
-        if server.headers:
+        if server.headers or oauth_auth is not None:
             http_client = await exit_stack.enter_async_context(
-                create_mcp_http_client(headers=dict(server.headers))
+                create_mcp_http_client(
+                    headers=dict(server.headers) or None,
+                    auth=oauth_auth,
+                )
             )
         streams = await exit_stack.enter_async_context(
             streamable_http_client(server.url or "", http_client=http_client)
@@ -170,18 +187,30 @@ async def _default_session_factory(
         from mcp.client.sse import sse_client
 
         read_stream, write_stream = await exit_stack.enter_async_context(
-            sse_client(server.url or "", headers=dict(server.headers) or None)
+            sse_client(
+                server.url or "",
+                headers=dict(server.headers) or None,
+                auth=oauth_auth,
+            )
         )
     else:
         raise ValueError(f"Server '{server.name}' has no valid transport configuration")
 
-    session = await exit_stack.enter_async_context(ClientSession(read_stream, write_stream))
+    session = await exit_stack.enter_async_context(
+        ClientSession(
+            read_stream,
+            write_stream,
+            list_roots_callback=list_roots_callback,
+            elicitation_callback=elicitation_callback,
+        )
+    )
     return session
 
 
 class McpServerManager:
     """Owns MCP server connections, cached tool/resource catalogs, and teardown."""
 
+    # 初始化连接池、单飞锁、缓存目录与信任审批回调
     def __init__(
         self,
         config: McpConfig,
@@ -192,58 +221,93 @@ class McpServerManager:
         cwd: Path | None = None,
         has_ui: bool = False,
         confirm_fn: ConfirmFn | None = None,
+        select_fn: SelectFn | None = None,
+        input_fn: InputFn | None = None,
+        notify_fn: Callable[[str], None] | None = None,
+        oauth_backend: SecretBackend | None = None,
         on_server_connected: Callable[[str], None] | None = None,
     ) -> None:
         self._config = config
         self._cache = cache
-        self._session_factory = session_factory or _default_session_factory
+        self._custom_session_factory = session_factory
         self._trust_store = trust_store
         self._cwd = cwd or Path.cwd()
         self._has_ui = has_ui
         self._confirm_fn = confirm_fn
+        self._select_fn = select_fn
+        self._input_fn = input_fn
+        self._notify_fn = notify_fn
+        self._oauth_backend = oauth_backend
         self._on_server_connected = on_server_connected
         self._connections: dict[str, LiveConnection] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._errors: dict[str, str] = {}
         self._catalog: dict[str, tuple[CachedTool, ...]] = {}
         self._resources: dict[str, tuple[CachedResource, ...]] = {}
+        self._prompts: dict[str, tuple[CachedPrompt, ...]] = {}
         self._instructions: dict[str, str | None] = {}
         self._project_trusted = False
         self._closed = False
 
+    # 返回当前生效的 MCP 配置快照
     @property
     def config(self) -> McpConfig:
         return self._config
 
+    # 返回当前会话绑定的工作目录
     @property
     def cwd(self) -> Path:
         return self._cwd
 
+    # 返回当前项目目录是否已通过 Tau 信任审批
     @property
     def project_trusted(self) -> bool:
         return self._project_trusted
 
+    # 原地替换当前生效的 MCP 配置快照
     def update_config(self, config: McpConfig) -> None:
         """Replace the active MCP configuration snapshot."""
         self._config = config
 
+    # 更新会话绑定的工作目录
     def set_cwd(self, cwd: Path) -> None:
         """Update the active session working directory."""
         self._cwd = cwd
 
+    # 记录宿主机传入的项目信任状态
     def set_project_trusted(self, trusted: bool) -> None:
         """Record the host session's project-trust decision."""
         self._project_trusted = trusted
 
+    # 注入宿主机的交互式确认弹窗能力（用于项目 server 与危险工具审批）
     def set_ui_confirm(self, *, has_ui: bool, confirm_fn: ConfirmFn | None) -> None:
         """Attach the host UI confirmation callback for interactive approvals."""
         self._has_ui = has_ui
         self._confirm_fn = confirm_fn
 
+    # 注入宿主机的完整交互 UI 回调（confirm / select / input / notify）
+    def set_ui_handlers(
+        self,
+        *,
+        has_ui: bool,
+        confirm_fn: ConfirmFn | None = None,
+        select_fn: SelectFn | None = None,
+        input_fn: InputFn | None = None,
+        notify_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        """Attach host UI callbacks for approvals, elicitation, and OAuth notices."""
+        self._has_ui = has_ui
+        self._confirm_fn = confirm_fn
+        self._select_fn = select_fn
+        self._input_fn = input_fn
+        self._notify_fn = notify_fn
+
+    # 注册服务器连接成功后的通知回调（如更新生命周期与侧边栏）
     def set_on_server_connected(self, callback: Callable[[str], None] | None) -> None:
         """Register a hook invoked whenever a server successfully connects."""
         self._on_server_connected = callback
 
+    # 同步加载磁盘缓存中的有效工具、资源与 instructions 目录
     def load_cached_catalog(self) -> None:
         """Synchronously hydrate the in-memory tool/resource catalog from disk cache."""
         self._cache.load()
@@ -256,8 +320,10 @@ class McpServerManager:
             if entry is not None:
                 self._catalog[name] = entry.tools
                 self._resources[name] = entry.resources
+                self._prompts[name] = entry.prompts
                 self._instructions[name] = entry.instructions
 
+    # 检查服务器是否被静态阻断（已禁用或未信任项目），返回阻断原因或 None
     def is_server_blocked(self, server: ServerConfig) -> str | None:
         """Return a static block reason if ``server`` cannot run, else ``None``."""
         if server.disabled:
@@ -266,6 +332,7 @@ class McpServerManager:
             return "project is untrusted; project-scoped MCP servers are blocked"
         return None
 
+    # 查询指定服务器当前的运行状态（connected/connecting/idle/blocked/disabled/error）
     def get_status(self, server_name: str) -> ServerStatus:
         server = self._config.servers.get(server_name)
         if server is None:
@@ -283,9 +350,11 @@ class McpServerManager:
             return "error"
         return "idle"
 
+    # 获取指定服务器最近一次连接或调用的错误信息
     def get_error(self, server_name: str) -> str | None:
         return self._errors.get(server_name)
 
+    # 返回所有未阻断服务器的已缓存工具目录
     def get_catalog(self) -> dict[str, tuple[CachedTool, ...]]:
         """Return currently known tools for all non-blocked, enabled servers."""
         result: dict[str, tuple[CachedTool, ...]] = {}
@@ -296,27 +365,40 @@ class McpServerManager:
                 result[name] = self._catalog[name]
         return result
 
+    # 返回单个服务器的已缓存工具元组
     def get_server_tools(self, server_name: str) -> tuple[CachedTool, ...] | None:
         server = self._config.servers.get(server_name)
         if server is None or self.is_server_blocked(server) is not None:
             return None
         return self._catalog.get(server_name)
 
+    # 返回单个服务器的已缓存 MCP 资源列表
     def get_server_resources(self, server_name: str) -> tuple[CachedResource, ...] | None:
         server = self._config.servers.get(server_name)
         if server is None or self.is_server_blocked(server) is not None:
             return None
         return self._resources.get(server_name)
 
+    # 返回单个服务器的已缓存 MCP Prompts 列表
+    def get_server_prompts(self, server_name: str) -> tuple[CachedPrompt, ...] | None:
+        server = self._config.servers.get(server_name)
+        if server is None or self.is_server_blocked(server) is not None:
+            return None
+        return self._prompts.get(server_name)
+
+    # 返回单个服务器在握手阶段提供的使用说明 instructions
     def get_instructions(self, server_name: str) -> str | None:
         return self._instructions.get(server_name)
 
+    # 统计当前活跃连接中的服务器数量
     def connected_count(self) -> int:
         return len(self._connections)
 
+    # 统计当前所有可用服务器已缓存的工具总数
     def cached_tool_count(self) -> int:
         return sum(len(tools) for tools in self.get_catalog().values())
 
+    # 获取或创建指定服务器的单飞异步锁，防止并发重复建连
     def _lock_for(self, server_name: str) -> asyncio.Lock:
         lock = self._locks.get(server_name)
         if lock is None:
@@ -324,11 +406,55 @@ class McpServerManager:
             self._locks[server_name] = lock
         return lock
 
+    # 创建底层 MCP ClientSession（注入 Roots、Elicitation 与 OAuth 2.1）
+    async def _create_session(
+        self,
+        server: ServerConfig,
+        exit_stack: AsyncExitStack,
+        *,
+        interactive_oauth: bool,
+    ) -> McpSessionLike:
+        if self._custom_session_factory is not None:
+            return await self._custom_session_factory(server, exit_stack)
+
+        async def _list_roots(_context: Any) -> Any:
+            return build_roots_result(self._cwd)
+
+        async def _elicit(_context: Any, params: Any) -> Any:
+            return await handle_elicitation_request(
+                params,
+                server_name=server.name,
+                has_ui=self._has_ui,
+                confirm_fn=self._confirm_fn,
+                select_fn=self._select_fn,
+                input_fn=self._input_fn,
+            )
+
+        oauth_auth: Any = None
+        if server_uses_oauth(server):
+            oauth_auth, _ = build_oauth_provider(
+                server,
+                tau_home=self._cache.path.parent,
+                backend=self._oauth_backend,
+                interactive=interactive_oauth,
+                notify_fn=self._notify_fn,
+            )
+
+        return await _default_session_factory(
+            server,
+            exit_stack,
+            list_roots_callback=_list_roots,
+            elicitation_callback=_elicit,
+            oauth_auth=oauth_auth,
+        )
+
+    # 按需建立（或复用）MCP 连接：校验信任审批、初始化握手并刷新缓存目录
     async def connect(
         self,
         server_name: str,
         *,
         force_refresh: bool = False,
+        interactive_oauth: bool | None = None,
     ) -> LiveConnection:
         """Connect to ``server_name`` (or reuse an active connection) and refresh its catalog."""
         if self._closed:
@@ -365,7 +491,16 @@ class McpServerManager:
 
             exit_stack = AsyncExitStack()
             try:
-                session = await self._session_factory(server, exit_stack)
+                allow_oauth_browser = (
+                    interactive_oauth
+                    if interactive_oauth is not None
+                    else (self._has_ui and self._config.settings.auto_auth)
+                )
+                session = await self._create_session(
+                    server,
+                    exit_stack,
+                    interactive_oauth=allow_oauth_browser,
+                )
                 init_result = await asyncio.wait_for(
                     session.initialize(),
                     timeout=server.request_timeout_seconds,
@@ -396,6 +531,7 @@ class McpServerManager:
                     await exit_stack.aclose()
                 raise
 
+    # 尝试调用 list_resources() 发现服务端资源，不支持时安全返回空元组
     async def _discover_resources(self, conn: LiveConnection) -> tuple[CachedResource, ...]:
         list_resources = getattr(conn.session, "list_resources", None)
         if list_resources is None:
@@ -428,6 +564,45 @@ class McpServerManager:
             )
         return tuple(discovered)
 
+    # 尝试调用 list_prompts() 发现服务端提示词模板，不支持时安全返回空元组
+    async def _discover_prompts(self, conn: LiveConnection) -> tuple[CachedPrompt, ...]:
+        list_prompts = getattr(conn.session, "list_prompts", None)
+        if list_prompts is None:
+            return ()
+        try:
+            result = await asyncio.wait_for(
+                list_prompts(),
+                timeout=conn.server.request_timeout_seconds,
+            )
+        except Exception:
+            return ()
+        raw_prompts = getattr(result, "prompts", None) or []
+        discovered: list[CachedPrompt] = []
+        for item in raw_prompts:
+            name = getattr(item, "name", None)
+            if not isinstance(name, str) or not name:
+                continue
+            desc = getattr(item, "description", None) or ""
+            raw_args = getattr(item, "arguments", None) or []
+            parsed_args: list[CachedPromptArgument] = []
+            for arg in raw_args:
+                a_name = getattr(arg, "name", None)
+                if not isinstance(a_name, str) or not a_name:
+                    continue
+                a_desc = getattr(arg, "description", None) or ""
+                parsed_args.append(
+                    CachedPromptArgument(
+                        name=a_name,
+                        description=str(a_desc),
+                        required=bool(getattr(arg, "required", False)),
+                    )
+                )
+            discovered.append(
+                CachedPrompt(name=name, description=str(desc), arguments=tuple(parsed_args))
+            )
+        return tuple(discovered)
+
+    # 分页拉取服务端完整工具与资源目录，过滤后更新内存并持久化到缓存
     async def _refresh_catalog(self, conn: LiveConnection) -> None:
         server = conn.server
         prefix_mode = server.tool_prefix or self._config.settings.tool_prefix
@@ -483,10 +658,13 @@ class McpServerManager:
 
         tools = _filter_tools(discovered, server)
         resources = await self._discover_resources(conn)
+        prompts = await self._discover_prompts(conn)
         conn.tools = tools
         conn.resources = resources
+        conn.prompts = prompts
         self._catalog[server.name] = tools
         self._resources[server.name] = resources
+        self._prompts[server.name] = prompts
         self._instructions[server.name] = conn.instructions
 
         entry = ServerCacheEntry(
@@ -495,16 +673,19 @@ class McpServerManager:
             instructions=conn.instructions,
             tools=tools,
             resources=resources,
+            prompts=prompts,
         )
         with contextlib.suppress(OSError):
             self._cache.put(server.name, entry)
 
+    # 按原始工具名从缓存目录中查找对应的 CachedTool 元数据
     def _find_cached_tool(self, server_name: str, original_tool_name: str) -> CachedTool:
         for tool in self._catalog.get(server_name, ()):
             if tool.original_name == original_tool_name:
                 return tool
         return CachedTool(name=original_tool_name, original_name=original_tool_name)
 
+    # 懒连接、执行工具级审批并在 active_calls 保护下调用远程 MCP 工具
     async def call_tool(
         self,
         server_name: str,
@@ -549,6 +730,7 @@ class McpServerManager:
             conn.active_calls = max(0, conn.active_calls - 1)
             conn.last_activity_at = time.monotonic()
 
+    # 懒连接并按 URI 读取远程 MCP 服务器暴露的资源内容
     async def read_resource(self, server_name: str, uri: str) -> Any:
         """Lazily connect and read an MCP resource by URI."""
         conn = await self.connect(server_name)
@@ -566,6 +748,54 @@ class McpServerManager:
             conn.active_calls = max(0, conn.active_calls - 1)
             conn.last_activity_at = time.monotonic()
 
+    # 懒连接并渲染远程 MCP 服务器的指定 Prompt 模板
+    async def get_prompt(
+        self,
+        server_name: str,
+        prompt_name: str,
+        arguments: dict[str, str] | None = None,
+    ) -> Any:
+        """Lazily connect and resolve an MCP prompt template."""
+        conn = await self.connect(server_name)
+        get_fn = getattr(conn.session, "get_prompt", None)
+        if get_fn is None:
+            raise RuntimeError(f"MCP server '{server_name}' does not support MCP prompts")
+        conn.active_calls += 1
+        conn.last_activity_at = time.monotonic()
+        try:
+            return await asyncio.wait_for(
+                get_fn(prompt_name, arguments=arguments or None),
+                timeout=conn.server.request_timeout_seconds,
+            )
+        finally:
+            conn.active_calls = max(0, conn.active_calls - 1)
+            conn.last_activity_at = time.monotonic()
+
+    # 显式发起 OAuth 2.1 登录流程并刷新服务器连接
+    async def authenticate(self, server_name: str) -> LiveConnection:
+        """Run interactive OAuth 2.1 authorization and connect to ``server_name``."""
+        server = self._config.servers.get(server_name)
+        if server is None:
+            raise KeyError(f"Unknown MCP server: {server_name}")
+        if not server.url:
+            raise ValueError(f"Server '{server_name}' is stdio and does not use OAuth")
+        await self.disconnect(server_name)
+        return await self.connect(server_name, force_refresh=True, interactive_oauth=True)
+
+    # 清除 Keychain 中保存的 OAuth 令牌并断开服务器
+    async def logout(self, server_name: str) -> bool:
+        """Clear stored OAuth tokens for ``server_name`` and disconnect it."""
+        server = self._config.servers.get(server_name)
+        if server is None:
+            raise KeyError(f"Unknown MCP server: {server_name}")
+        await self.disconnect(server_name)
+        return logout_server_oauth(
+            server,
+            tau_home=self._cache.path.parent,
+            backend=self._oauth_backend,
+        )
+
+    # 带超时保护地断开单个服务器并关闭其 AsyncExitStack 托管的全部资源
     async def disconnect(self, server_name: str, *, timeout: float = 3.0) -> bool:
         """Disconnect one server if connected. Returns ``True`` if it was connected."""
         async with self._lock_for(server_name):
@@ -576,11 +806,13 @@ class McpServerManager:
                 await asyncio.wait_for(conn.exit_stack.aclose(), timeout=timeout)
             return True
 
+    # 先断开旧连接再强制重新握手并刷新工具目录
     async def reconnect(self, server_name: str) -> LiveConnection:
         """Disconnect (if connected) and establish a fresh connection."""
         await self.disconnect(server_name)
         return await self.connect(server_name, force_refresh=True)
 
+    # 扫描并关闭超过空闲超时且无活跃调用的 lazy 服务器
     async def close_idle(self) -> list[str]:
         """Disconnect lazy servers that have exceeded their idle timeout."""
         now = time.monotonic()
@@ -601,6 +833,7 @@ class McpServerManager:
                 closed_names.append(name)
         return closed_names
 
+    # 并发关闭所有活跃 MCP 连接（用于 session_shutdown / /reload 有界清理）
     async def close_all(self, *, timeout: float = 3.0) -> None:
         """Shut down all active MCP connections with a bounded drain timeout."""
         self._closed = True

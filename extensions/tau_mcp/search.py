@@ -20,11 +20,13 @@ class RankedToolMatch:
     score: float
 
 
+# 归一化工具名（转小写并将连字符替换为下划线）以支持模糊匹配
 def normalize_tool_token(name: str) -> str:
     """Normalize hyphens and case for fuzzy tool name lookup."""
     return name.strip().lower().replace("-", "_")
 
 
+# 收集服务器配置中命中该工具的所有 searchKeywords 关键词
 def _collect_keywords(server: ServerConfig, tool: CachedTool) -> tuple[str, ...]:
     if not server.search_keywords:
         return ()
@@ -41,6 +43,7 @@ def _collect_keywords(server: ServerConfig, tool: CachedTool) -> tuple[str, ...]
     return tuple(words)
 
 
+# 计算空格分词查询与单个工具的加权相关性得分
 def score_tool_match(
     query: str,
     server: ServerConfig,
@@ -104,6 +107,7 @@ def score_tool_match(
     return total
 
 
+# 在已缓存的 MCP 工具目录中执行加权关键词或正则分页搜索
 def search_tools(
     query: str,
     catalog: Mapping[str, Sequence[CachedTool]],
@@ -165,6 +169,7 @@ def search_tools(
     return page, total, None
 
 
+# 按精确/模糊规则解析工具名，未命中时返回 Top-3 拼写纠错建议
 def resolve_tool_name(
     tool_name: str,
     catalog: Mapping[str, Sequence[CachedTool]],

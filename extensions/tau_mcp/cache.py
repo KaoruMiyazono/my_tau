@@ -8,11 +8,20 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .types import CachedResource, CachedTool, ServerCacheEntry, ServerConfig, ToolAnnotations
+from .types import (
+    CachedPrompt,
+    CachedPromptArgument,
+    CachedResource,
+    CachedTool,
+    ServerCacheEntry,
+    ServerConfig,
+    ToolAnnotations,
+)
 
 CACHE_VERSION = 1
 
 
+# 计算服务器身份配置哈希（排除 lifecycle 等纯运行时参数）
 def compute_server_hash(server: ServerConfig) -> str:
     """Compute a deterministic hash over identity fields that affect tool output.
 
@@ -37,6 +46,7 @@ def compute_server_hash(server: ServerConfig) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+# 将工具注解对象序列化为 JSON 字典
 def _serialize_annotations(annotations: ToolAnnotations | None) -> dict[str, bool] | None:
     if annotations is None:
         return None
@@ -52,6 +62,7 @@ def _serialize_annotations(annotations: ToolAnnotations | None) -> dict[str, boo
     return data or None
 
 
+# 从 JSON 字典反序列化工具注解对象
 def _deserialize_annotations(raw: Any) -> ToolAnnotations | None:
     if not isinstance(raw, dict):
         return None
@@ -63,6 +74,7 @@ def _deserialize_annotations(raw: Any) -> ToolAnnotations | None:
     )
 
 
+# 将单个服务器的缓存条目序列化为可落盘的字典
 def _serialize_entry(entry: ServerCacheEntry) -> dict[str, Any]:
     return {
         "config_hash": entry.config_hash,
@@ -87,9 +99,25 @@ def _serialize_entry(entry: ServerCacheEntry) -> dict[str, Any]:
             }
             for res in entry.resources
         ],
+        "prompts": [
+            {
+                "name": prompt.name,
+                "description": prompt.description,
+                "arguments": [
+                    {
+                        "name": arg.name,
+                        "description": arg.description,
+                        "required": arg.required,
+                    }
+                    for arg in prompt.arguments
+                ],
+            }
+            for prompt in entry.prompts
+        ],
     }
 
 
+# 从磁盘 JSON 字典反序列化单个服务器的缓存条目
 def _deserialize_entry(raw: Any) -> ServerCacheEntry | None:
     if not isinstance(raw, dict):
         return None
@@ -142,26 +170,64 @@ def _deserialize_entry(raw: Any) -> ServerCacheEntry | None:
                     mime_type=mime if isinstance(mime, str) else None,
                 )
             )
+    prompts: list[CachedPrompt] = []
+    raw_prompts = raw.get("prompts")
+    if isinstance(raw_prompts, list):
+        for item in raw_prompts:
+            if not isinstance(item, dict):
+                continue
+            p_name = item.get("name")
+            if not isinstance(p_name, str) or not p_name:
+                continue
+            p_desc = item.get("description")
+            raw_args = item.get("arguments")
+            parsed_args: list[CachedPromptArgument] = []
+            if isinstance(raw_args, list):
+                for arg_item in raw_args:
+                    if not isinstance(arg_item, dict):
+                        continue
+                    a_name = arg_item.get("name")
+                    if not isinstance(a_name, str) or not a_name:
+                        continue
+                    a_desc = arg_item.get("description")
+                    parsed_args.append(
+                        CachedPromptArgument(
+                            name=a_name,
+                            description=a_desc if isinstance(a_desc, str) else "",
+                            required=bool(arg_item.get("required", False)),
+                        )
+                    )
+            prompts.append(
+                CachedPrompt(
+                    name=p_name,
+                    description=p_desc if isinstance(p_desc, str) else "",
+                    arguments=tuple(parsed_args),
+                )
+            )
     return ServerCacheEntry(
         config_hash=config_hash,
         cached_at=float(cached_at),
         instructions=instructions,
         tools=tuple(tools),
         resources=tuple(resources),
+        prompts=tuple(prompts),
     )
 
 
 class MetadataCache:
     """Atomic JSON metadata cache stored under ``<tau_home>/mcp-cache.json``."""
 
+    # 初始化元数据缓存实例并绑定缓存文件路径
     def __init__(self, path: Path) -> None:
         self._path = path
         self._entries: dict[str, ServerCacheEntry] = {}
 
+    # 返回元数据缓存文件的磁盘路径
     @property
     def path(self) -> Path:
         return self._path
 
+    # 从磁盘加载缓存条目，损坏或版本不匹配时安全回退为空
     def load(self) -> dict[str, ServerCacheEntry]:
         """Load cached server entries from disk, ignoring corrupt or mismatched files."""
         self._entries.clear()
@@ -184,6 +250,7 @@ class MetadataCache:
                 self._entries[name] = entry
         return dict(self._entries)
 
+    # 仅当缓存哈希与当前服务器配置一致时才返回有效缓存
     def get_valid(self, server: ServerConfig) -> ServerCacheEntry | None:
         """Return cached metadata only when it matches ``server``'s current hash."""
         entry = self._entries.get(server.name)
@@ -193,11 +260,13 @@ class MetadataCache:
             return None
         return entry
 
+    # 更新内存中的单个服务器缓存并原子持久化到磁盘
     def put(self, server_name: str, entry: ServerCacheEntry) -> None:
         """Update one server entry in memory and atomically persist to disk."""
         self._entries[server_name] = entry
         self.save()
 
+    # 先合并磁盘已有条目再通过临时文件原子替换落盘，防多进程互相覆盖
     def save(self) -> None:
         """Atomically persist all entries, merging with any concurrent updates on disk."""
         self._path.parent.mkdir(parents=True, exist_ok=True)

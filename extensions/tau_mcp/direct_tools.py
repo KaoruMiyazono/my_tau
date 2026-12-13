@@ -13,6 +13,7 @@ from .proxy_tool import convert_mcp_call_result
 from .types import CachedTool, ServerConfig
 
 
+# 判断某个缓存工具是否应提升为模型可直接调用的一级工具
 def _should_promote_tool(server: ServerConfig, tool: CachedTool, global_direct: bool) -> bool:
     spec = server.direct_tools
     if isinstance(spec, bool):
@@ -20,6 +21,7 @@ def _should_promote_tool(server: ServerConfig, tool: CachedTool, global_direct: 
     return tool.original_name in spec or tool.name in spec
 
 
+# 为单个缓存的 MCP 工具构造对应的原生 AgentTool
 def _make_direct_tool(
     manager: McpServerManager,
     server_name: str,
@@ -31,6 +33,7 @@ def _make_direct_tool(
         else {"type": "object", "properties": {}}
     )
 
+    # 执行直调 MCP 工具：检查取消、桥接进度、调用服务端并做输出截断护栏
     async def _execute(
         tool_call_id: str,
         arguments: Mapping[str, JSONValue],
@@ -44,6 +47,7 @@ def _make_direct_tool(
                 details={"cancelled": True},
             )
 
+        # 将 MCP 服务端推送的进度通知转发给 Tau TUI 实时进度行
         async def _on_progress(progress: float, total: float | None, message: str | None) -> None:
             if on_update is None:
                 return
@@ -77,6 +81,7 @@ def _make_direct_tool(
             max_chars=manager.config.settings.output_guard_max_chars,
         )
 
+    # 在 TUI 中将直调工具调用渲染为紧凑单行
     def _render_call(arguments: Mapping[str, JSONValue]) -> str | None:
         if not arguments:
             return f"▸ {tool_meta.name}()"
@@ -84,6 +89,7 @@ def _make_direct_tool(
         suffix = ", ..." if len(arguments) > 3 else ""
         return f"▸ {tool_meta.name}({keys}{suffix})"
 
+    # 在 TUI 中按折叠/展开状态渲染工具执行结果
     def _render_result(result: AgentToolResult, *, expanded: bool) -> str | None:
         text = result.text.strip()
         if not text:
@@ -110,6 +116,7 @@ def _make_direct_tool(
     )
 
 
+# 扫描已缓存目录，批量生成所有启用 directTools 的一级 AgentTool
 def build_direct_tools(manager: McpServerManager) -> list[AgentTool]:
     """Build first-class ``AgentTool``s for cached MCP tools opted into ``directTools``."""
     global_direct = manager.config.settings.direct_tools

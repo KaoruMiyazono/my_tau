@@ -25,6 +25,7 @@ class ToolAnnotations:
     idempotent: bool | None = None
     open_world: bool | None = None
 
+    # 将工具注解转为简短可读的标签元组（如 read-only、destructive）
     def summary_tags(self) -> tuple[str, ...]:
         tags: list[str] = []
         if self.read_only is True:
@@ -60,6 +61,35 @@ class CachedResource:
 
 
 @dataclass(frozen=True, slots=True)
+class CachedPromptArgument:
+    """One argument accepted by an MCP prompt template."""
+
+    name: str
+    description: str = ""
+    required: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CachedPrompt:
+    """Serializable MCP prompt metadata cached from a server."""
+
+    name: str
+    description: str = ""
+    arguments: tuple[CachedPromptArgument, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthConfig:
+    """Optional OAuth 2.1 configuration for a remote HTTP/SSE MCP server."""
+
+    enabled: bool = True
+    client_id: str | None = None
+    client_secret: str | None = None
+    scope: str | None = None
+    redirect_uri: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ServerCacheEntry:
     """Cached metadata snapshot for a single MCP server."""
 
@@ -68,6 +98,7 @@ class ServerCacheEntry:
     instructions: str | None = None
     tools: tuple[CachedTool, ...] = ()
     resources: tuple[CachedResource, ...] = ()
+    prompts: tuple[CachedPrompt, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +116,7 @@ class ServerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     bearer_token: str | None = None
     bearer_token_env: str | None = None
+    oauth: OAuthConfig | None = None
     description: str | None = None
     lifecycle: LifecycleMode = "lazy"
     idle_timeout_minutes: float | None = None
@@ -99,6 +131,7 @@ class ServerConfig:
     source_scope: ConfigSourceScope = "user"
     source_files: tuple[str, ...] = ()
 
+    # 根据 command 或 url 推导实际使用的 MCP 传输协议
     @property
     def resolved_transport(self) -> TransportKind | None:
         if self.command:
@@ -119,6 +152,7 @@ class AdapterSettings:
     output_guard_max_chars: int = 24_000
     project_servers: ProjectServerPolicy = "ask"
     direct_tools: bool = False
+    auto_auth: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +164,7 @@ class McpConfig:
     diagnostics: tuple[str, ...] = ()
 
 
+# 根据前缀模式将服务器名称规范化为工具名前缀
 def normalize_server_prefix(server_name: str, mode: ToolPrefixMode) -> str:
     """Return the tool-name prefix for a server under the given prefix mode."""
     if mode == "none":
@@ -142,6 +177,7 @@ def normalize_server_prefix(server_name: str, mode: ToolPrefixMode) -> str:
     return f"{cleaned}_" if cleaned else ""
 
 
+# 拼接服务器前缀与原始工具名，生成对外暴露的工具名称
 def format_exposed_tool_name(
     server_name: str,
     original_name: str,

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .cache import MetadataCache
-from .commands import build_mcp_command_handler
+from .commands import build_mcp_auth_command_handler, build_mcp_command_handler
 from .config import load_mcp_config
 from .direct_tools import build_direct_tools
 from .lifecycle import McpLifecycleManager
@@ -17,6 +17,7 @@ from .proxy_tool import build_mcp_proxy_tool
 from .trust import ProjectTrustStore
 
 
+# 更新 Tau TUI 侧边栏中的 MCP 连接数与缓存工具数状态栏
 def _update_sidebar(context: Any, manager: McpServerManager) -> None:
     ui = getattr(context, "ui", None)
     sidebar = getattr(ui, "sidebar", None)
@@ -34,12 +35,14 @@ def _update_sidebar(context: Any, manager: McpServerManager) -> None:
     sidebar.set_section("mcp", title="MCP", content=lines)
 
 
+# 构造扩展入口函数 setup(tau)，支持注入自定义 session_factory 用于离线测试
 def create_mcp_extension(
     *,
     session_factory: SessionFactory | None = None,
 ) -> Any:
     """Create a ``setup(tau)`` function, with optional ``session_factory`` for tests."""
 
+    # 同步扩展入口：读取缓存、注册 mcp 代理工具、提升 directTools 与 /mcp 命令
     def setup(tau: Any) -> None:
         paths = tau.context.paths
         cache = MetadataCache(paths.home / "mcp-cache.json")
@@ -60,6 +63,7 @@ def create_mcp_extension(
         active_context: list[Any] = []
         background_tasks: set[asyncio.Task[Any]] = set()
 
+        # 安全刷新当前活跃会话的侧边栏状态
         def _refresh_sidebar() -> None:
             if active_context:
                 with contextlib.suppress(Exception):
@@ -67,6 +71,7 @@ def create_mcp_extension(
 
         lifecycle = McpLifecycleManager(manager, on_state_change=_refresh_sidebar)
 
+        # 服务器连接成功回调：记录保活激活、重置退避并刷新侧边栏
         def _on_server_connected(server_name: str) -> None:
             lifecycle.mark_activated(server_name)
             lifecycle.reset_backoff(server_name)
@@ -82,12 +87,26 @@ def create_mcp_extension(
 
         tau.register_command(
             "mcp",
-            build_mcp_command_handler(manager, on_state_change=_refresh_sidebar),
-            description="Inspect and manage MCP servers and cached tools",
-            usage="/mcp [status | tools | connect | reconnect | disconnect | disable | enable]",
+            build_mcp_command_handler(
+                manager,
+                tau_home=paths.home,
+                on_state_change=_refresh_sidebar,
+            ),
+            description="Open interactive MCP panel or manage servers/tools/prompts/setup",
+            usage=(
+                "/mcp [setup | status | tools | prompts | connect | reconnect | "
+                "disconnect | auth | logout | disable | enable]"
+            ),
             aliases=("mcp-adapter",),
         )
+        tau.register_command(
+            "mcp-auth",
+            build_mcp_auth_command_handler(manager, on_state_change=_refresh_sidebar),
+            description="Sign in to a remote OAuth 2.1 MCP server",
+            usage="/mcp-auth <server>",
+        )
 
+        # 后台异步连接所有配置为 eager 或 keep-alive 的服务器
         async def _connect_eager_servers() -> None:
             for name, cfg in list(manager.config.servers.items()):
                 if cfg.lifecycle not in ("eager", "keep-alive"):
@@ -98,6 +117,7 @@ def create_mcp_extension(
                     await manager.connect(name)
             _refresh_sidebar()
 
+        # 会话启动钩子：重载含项目层的配置、注入信任/审批回调并启动生命周期循环
         async def _on_session_start(event: Any, context: Any) -> None:
             del event
             active_context.clear()
@@ -114,9 +134,15 @@ def create_mcp_extension(
             manager.set_project_trusted(bool(context.project_trusted))
             ui = getattr(context, "ui", None)
             confirm_fn = getattr(ui, "confirm", None)
-            manager.set_ui_confirm(
+            select_fn = getattr(ui, "select", None)
+            input_fn = getattr(ui, "input", None)
+            notify_fn = getattr(ui, "notify", None)
+            manager.set_ui_handlers(
                 has_ui=bool(getattr(context, "has_ui", False)),
                 confirm_fn=confirm_fn if callable(confirm_fn) else None,
+                select_fn=select_fn if callable(select_fn) else None,
+                input_fn=input_fn if callable(input_fn) else None,
+                notify_fn=(lambda msg: notify_fn(msg, "info")) if callable(notify_fn) else None,
             )
             manager.load_cached_catalog()
             _update_sidebar(context, manager)
@@ -131,6 +157,7 @@ def create_mcp_extension(
                 background_tasks.add(eager_task)
                 eager_task.add_done_callback(background_tasks.discard)
 
+        # 会话关闭钩子：停止后台巡检、移除侧边栏并有界关闭所有 MCP 连接
         async def _on_session_shutdown(event: Any, context: Any) -> None:
             del event
             await lifecycle.stop()

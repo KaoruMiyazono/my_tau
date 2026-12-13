@@ -69,15 +69,25 @@ MCP_TOOL_PARAMETERS: dict[str, JSONValue] = {
             "type": "string",
             "description": "Read an MCP resource by URI (requires `server`).",
         },
+        "prompts": {
+            "type": "string",
+            "description": "List cached MCP prompt templates exposed by a server.",
+        },
+        "getPrompt": {
+            "type": "string",
+            "description": "Render an MCP prompt template (requires `server`, optional `args`).",
+        },
     },
 }
 
 
+# 从工具参数字典中安全提取可选字符串字段
 def _opt_str(arguments: Mapping[str, JSONValue], key: str) -> str | None:
     value = arguments.get(key)
     return value if isinstance(value, str) else None
 
 
+# 从工具参数字典中安全提取可选整数字段（排除布尔值）
 def _opt_int(arguments: Mapping[str, JSONValue], key: str, default: int) -> int:
     value = arguments.get(key)
     if isinstance(value, int) and not isinstance(value, bool):
@@ -85,6 +95,7 @@ def _opt_int(arguments: Mapping[str, JSONValue], key: str, default: int) -> int:
     return default
 
 
+# 从顶层 JSON Schema 生成简明参数签名（如 (query, limit?)）
 def _format_top_level_params(schema: Mapping[str, JSONValue] | None) -> str:
     if not isinstance(schema, Mapping):
         return ""
@@ -99,6 +110,7 @@ def _format_top_level_params(schema: Mapping[str, JSONValue] | None) -> str:
     return f"({', '.join(ordered)})"
 
 
+# Output Guard：超长文本截断返回并将完整内容落盘到临时文件
 def _guard_text(text: str, max_chars: int, *, label: str) -> tuple[str, str | None]:
     if len(text) <= max_chars:
         return text, None
@@ -122,6 +134,7 @@ def _guard_text(text: str, max_chars: int, *, label: str) -> tuple[str, str | No
     return truncated, saved_path
 
 
+# 将 MCP CallToolResult（文本/图片/嵌入资源）转换为 Tau AgentToolResult
 def convert_mcp_call_result(
     raw_result: Any,
     *,
@@ -181,6 +194,7 @@ def convert_mcp_call_result(
     return AgentToolResult(content=blocks, details=details)
 
 
+# 生成所有已配置 MCP 服务器的状态总览结果
 def _format_status(manager: McpServerManager) -> AgentToolResult:
     servers = manager.config.servers
     if not servers:
@@ -229,6 +243,7 @@ def _format_status(manager: McpServerManager) -> AgentToolResult:
     )
 
 
+# 生成单个 MCP 服务器的工具签名列表与 instructions 预览
 def _format_server_tools(manager: McpServerManager, server_name: str) -> AgentToolResult:
     cfg = manager.config.servers.get(server_name)
     if cfg is None:
@@ -277,11 +292,13 @@ def _format_server_tools(manager: McpServerManager, server_name: str) -> AgentTo
     )
 
 
+# 生成单个工具的完整描述、注解提示与 JSON Schema（首次 describe 同 server 时附带 instructions）
 def _format_describe(
     manager: McpServerManager,
     tool_name: str,
     *,
     server_filter: str | None,
+    seen_instructions: set[str] | None = None,
 ) -> AgentToolResult:
     matches, suggestions = resolve_tool_name(
         tool_name,
@@ -323,6 +340,13 @@ def _format_describe(
     else:
         lines.append("Input Schema: (none)")
 
+    instructions = manager.get_instructions(server_name)
+    if instructions and seen_instructions is not None and server_name not in seen_instructions:
+        seen_instructions.add(server_name)
+        lines.append("")
+        lines.append("Server Instructions:")
+        lines.append(instructions)
+
     guarded, saved_path = _guard_text(
         "\n".join(lines),
         manager.config.settings.output_guard_max_chars,
@@ -334,6 +358,7 @@ def _format_describe(
     return AgentToolResult(content=[TextContent(text=guarded)], details=details)
 
 
+# 在 TUI 中将 mcp 代理调用渲染为带子命令的紧凑单行
 def _render_mcp_call(arguments: Mapping[str, JSONValue]) -> str | None:
     tool_arg = _opt_str(arguments, "tool")
     if tool_arg:
@@ -356,12 +381,19 @@ def _render_mcp_call(arguments: Mapping[str, JSONValue]) -> str | None:
     read_res_arg = _opt_str(arguments, "readResource")
     if read_res_arg:
         return f"▸ mcp readResource {read_res_arg}"
+    prompts_arg = _opt_str(arguments, "prompts")
+    if prompts_arg:
+        return f"▸ mcp prompts {prompts_arg}"
+    get_prompt_arg = _opt_str(arguments, "getPrompt")
+    if get_prompt_arg:
+        return f"▸ mcp prompt {get_prompt_arg}"
     server_arg = _opt_str(arguments, "server")
     if server_arg:
         return f"▸ mcp server {server_arg}"
     return "▸ mcp status"
 
 
+# 在 TUI 中按折叠/展开状态渲染 mcp 代理返回结果
 def _render_mcp_result(result: AgentToolResult, *, expanded: bool) -> str | None:
     text = result.text.strip()
     if not text:
@@ -375,9 +407,12 @@ def _render_mcp_result(result: AgentToolResult, *, expanded: bool) -> str | None
     return first
 
 
+# 构造单一低上下文的 mcp 代理 AgentTool
 def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
     """Construct the single low-context ``mcp`` proxy ``AgentTool``."""
+    seen_instructions: set[str] = set()
 
+    # 代理工具主分发函数：按参数路由到 connect/instructions/search/describe/call/resources/status
     async def execute_mcp(
         tool_call_id: str,
         arguments: Mapping[str, JSONValue],
@@ -399,6 +434,8 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
         tool_target = _opt_str(arguments, "tool")
         resources_target = _opt_str(arguments, "resources")
         read_resource_uri = _opt_str(arguments, "readResource")
+        prompts_target = _opt_str(arguments, "prompts")
+        get_prompt_name = _opt_str(arguments, "getPrompt")
 
         # 1. Connect / refresh server
         if connect_target:
@@ -414,6 +451,9 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
                     details={"mode": "connect", "server": connect_target, "error": str(exc)},
                 )
             msg = f"Connected to MCP server '{connect_target}' ({len(conn.tools)} tools cached)."
+            if conn.instructions:
+                hint = f'mcp({{"instructions": "{connect_target}"}})'
+                msg += f" Server instructions available via {hint}."
             return AgentToolResult(
                 content=[TextContent(text=msg)],
                 details={"mode": "connect", "server": connect_target, "toolCount": len(conn.tools)},
@@ -484,7 +524,12 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
 
         # 4. Describe tool
         if describe_target:
-            return _format_describe(manager, describe_target, server_filter=server_filter)
+            return _format_describe(
+                manager,
+                describe_target,
+                server_filter=server_filter,
+                seen_instructions=seen_instructions,
+            )
 
         # 5. Execute MCP tool
         if tool_target:
@@ -549,6 +594,7 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
                     )
                 parsed_args = decoded
 
+            # 将远程 MCP 工具的进度通知桥接到 Tau TUI 实时更新回调
             async def _on_progress(
                 progress: float, total: float | None, message: str | None
             ) -> None:
@@ -670,6 +716,95 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
                 res_details["savedOutputPath"] = saved_path
             return AgentToolResult(content=[TextContent(text=guarded)], details=res_details)
 
+        # 5d. List server prompts
+        if prompts_target:
+            cfg = manager.config.servers.get(prompts_target)
+            if cfg is None:
+                return AgentToolResult(
+                    content=[TextContent(text=f"Unknown MCP server '{prompts_target}'.")],
+                    details={"mode": "prompts", "error": "unknown_server"},
+                )
+            block_reason = manager.is_server_blocked(cfg)
+            if block_reason is not None:
+                msg = f"MCP server '{prompts_target}' is blocked: {block_reason}"
+                return AgentToolResult(
+                    content=[TextContent(text=msg)],
+                    details={"mode": "prompts", "error": "blocked"},
+                )
+            prompt_list = manager.get_server_prompts(prompts_target)
+            if prompt_list is None:
+                return AgentToolResult(
+                    content=[
+                        TextContent(
+                            text=(
+                                f"No cached prompts for '{prompts_target}'. "
+                                f'Call mcp({{"connect": "{prompts_target}"}}) first.'
+                            )
+                        )
+                    ],
+                    details={"mode": "prompts", "server": prompts_target, "cached": False},
+                )
+            if not prompt_list:
+                return AgentToolResult(
+                    content=[TextContent(text=f"Server '{prompts_target}' exposes no prompts.")],
+                    details={"mode": "prompts", "server": prompts_target, "count": 0},
+                )
+            lines = [f"Prompts on '{prompts_target}' ({len(prompt_list)}):"]
+            for p in prompt_list:
+                arg_names = [f"{a.name}" if a.required else f"{a.name}?" for a in p.arguments]
+                sig = f"({', '.join(arg_names)})" if arg_names else "()"
+                desc = f" — {p.description}" if p.description else ""
+                lines.append(f"- {p.name}{sig}{desc}")
+            return AgentToolResult(
+                content=[TextContent(text="\n".join(lines))],
+                details={"mode": "prompts", "server": prompts_target, "count": len(prompt_list)},
+            )
+
+        # 5e. Resolve MCP prompt template
+        if get_prompt_name:
+            if not server_filter:
+                return AgentToolResult(
+                    content=[TextContent(text="`getPrompt` requires `server` to be specified.")],
+                    details={"mode": "getPrompt", "error": "missing_server"},
+                )
+            raw_p_args = arguments.get("args")
+            p_args: dict[str, str] = {}
+            if isinstance(raw_p_args, Mapping):
+                p_args = {str(k): str(v) for k, v in raw_p_args.items() if v is not None}
+            try:
+                raw_prompt = await manager.get_prompt(server_filter, get_prompt_name, p_args)
+            except Exception as exc:
+                return AgentToolResult(
+                    content=[
+                        TextContent(text=f"Failed to get prompt '{get_prompt_name}': {exc}")
+                    ],
+                    details={"mode": "getPrompt", "server": server_filter, "error": str(exc)},
+                )
+            msgs = getattr(raw_prompt, "messages", None) or []
+            rendered: list[str] = []
+            for m in msgs:
+                role = getattr(m, "role", "user")
+                c = getattr(m, "content", None)
+                c_text = getattr(c, "text", None) if c is not None else None
+                if isinstance(c_text, str):
+                    rendered.append(f"[{role}]\n{c_text}")
+                elif c is not None:
+                    rendered.append(f"[{role}]\n{c}")
+            body = "\n\n".join(rendered) if rendered else "(empty MCP prompt)"
+            guarded, saved_path = _guard_text(
+                body,
+                manager.config.settings.output_guard_max_chars,
+                label=f"prompt_{server_filter}_{get_prompt_name}",
+            )
+            p_details: dict[str, JSONValue] = {
+                "mode": "getPrompt",
+                "server": server_filter,
+                "prompt": get_prompt_name,
+            }
+            if saved_path is not None:
+                p_details["savedOutputPath"] = saved_path
+            return AgentToolResult(content=[TextContent(text=guarded)], details=p_details)
+
         # 6. List single server tools
         if server_filter:
             return _format_server_tools(manager, server_filter)
@@ -683,7 +818,8 @@ def build_mcp_proxy_tool(manager: McpServerManager) -> AgentTool:
         description=(
             "Access Model Context Protocol (MCP) servers on demand. "
             "Use {} for status, {server} to list a server's tools, {search} to find tools, "
-            "{describe} for parameter schema, {connect} to refresh, and {tool, args} to invoke."
+            "{describe} for parameter schema, {instructions} for server usage guidance, "
+            "{connect} to refresh, and {tool, args} to invoke."
         ),
         parameters=MCP_TOOL_PARAMETERS,
         execute_fn=execute_mcp,

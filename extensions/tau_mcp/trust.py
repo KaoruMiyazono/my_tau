@@ -25,14 +25,17 @@ class ProjectTrustStore:
     its prior approval and triggers re-confirmation.
     """
 
+    # 初始化项目审批记录存储（对应 ~/.tau/mcp-trust.json）
     def __init__(self, path: Path) -> None:
         self._path = path
         self._approvals: dict[str, dict[str, str]] = {}
 
+    # 返回审批记录文件的磁盘路径
     @property
     def path(self) -> Path:
         return self._path
 
+    # 从磁盘加载已保存的项目级服务器审批记录
     def load(self) -> None:
         self._approvals.clear()
         if not self._path.is_file():
@@ -55,6 +58,7 @@ class ProjectTrustStore:
                 if isinstance(srv, str) and isinstance(cfg_hash, str)
             }
 
+    # 将项目工作目录规范化为绝对路径字符串作为存储键
     @staticmethod
     def _canonical_cwd(cwd: Path) -> str:
         try:
@@ -62,22 +66,26 @@ class ProjectTrustStore:
         except OSError:
             return str(cwd)
 
+    # 检查某项目下的指定服务器配置哈希是否已获用户批准
     def is_approved(self, cwd: Path, server: ServerConfig) -> bool:
         key = self._canonical_cwd(cwd)
         expected = compute_server_hash(server)
         return self._approvals.get(key, {}).get(server.name) == expected
 
+    # 记录并持久化用户对某项目服务器当前配置哈希的批准
     def approve(self, cwd: Path, server: ServerConfig) -> None:
         key = self._canonical_cwd(cwd)
         self._approvals.setdefault(key, {})[server.name] = compute_server_hash(server)
         self._save()
 
+    # 撤销某项目下指定服务器的已批准记录
     def revoke(self, cwd: Path, server_name: str) -> None:
         key = self._canonical_cwd(cwd)
         if key in self._approvals and server_name in self._approvals[key]:
             del self._approvals[key][server_name]
             self._save()
 
+    # 通过临时文件原子替换将审批记录写入磁盘
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": TRUST_STORE_VERSION, "projects": self._approvals}
@@ -86,6 +94,7 @@ class ProjectTrustStore:
         os.replace(tmp, self._path)
 
 
+# 校验项目级 MCP 服务器是否允许连接，未审批且有 UI 时弹窗确认并落盘
 async def ensure_project_server_approved(
     server: ServerConfig,
     *,
@@ -131,6 +140,7 @@ async def ensure_project_server_approved(
     return True, None
 
 
+# 根据 approveTools 策略和 MCP 注解判断调用该工具前是否需要人工确认
 def is_tool_approval_required(server: ServerConfig, tool: CachedTool) -> bool:
     """Return whether invoking ``tool`` requires explicit user confirmation."""
     policy = server.approve_tools
@@ -156,6 +166,7 @@ def is_tool_approval_required(server: ServerConfig, tool: CachedTool) -> bool:
     return False
 
 
+# 在执行高风险 MCP 工具前弹窗请求用户确认，无 UI 或拒绝时阻断执行
 async def ensure_tool_call_approved(
     server: ServerConfig,
     tool: CachedTool,
