@@ -6,12 +6,18 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit
 
 from tau_personal.memory import MemoryConfig, MemoryScope
 from tau_personal.memory.models import MemoryFailure
 from tau_personal.runtime.diagnostics import Diagnostic, Reason, Stage
-from tau_personal.runtime.host import HostSettings
+from tau_personal.runtime.host import (
+    HostSettings,
+    PersonalResourceError,
+    Profile,
+    personal_extension_paths,
+)
 from tau_personal.runtime.timezones import parse_zone
 
 
@@ -48,6 +54,7 @@ def load_config(path: Path) -> Config:
         "runtime": {
             "cwd",
             "data_dir",
+            "profile",
             "alwayson_enabled",
             "alwayson_timezone",
             "approvals_enabled",
@@ -77,6 +84,11 @@ def load_config(path: Path) -> Config:
             raise ConfigError(name)
 
     runtime = data.get("runtime", {})
+    if "profile" not in runtime:
+        raise ConfigError("runtime.profile", Reason.EMPTY)
+    profile = runtime["profile"]
+    if type(profile) is not str or profile not in ("personal", "coding"):
+        raise ConfigError("runtime.profile", Reason.INVALID)
     approvals = runtime.get("approvals_enabled", False)
     if type(approvals) is not bool:
         raise ConfigError("runtime.approvals_enabled", Reason.INVALID)
@@ -169,6 +181,18 @@ def load_config(path: Path) -> Config:
         raise ConfigError("resources.extension_paths", Reason.RESOURCE)
     if project and not (extensions and trust):
         raise ConfigError("resources.project_extensions_enabled", Reason.RESOURCE)
+    resolved_paths = tuple(location(v, "resources.extension_paths") for v in extension_paths)
+    if profile == "personal":
+        try:
+            resolved_paths = personal_extension_paths(
+                trust_project=trust,
+                project_extensions_enabled=project,
+                skills_enabled=skills,
+                extensions_enabled=extensions,
+                extension_paths=resolved_paths,
+            )
+        except PersonalResourceError as error:
+            raise ConfigError(error.field, Reason.RESOURCE) from None
     memory_table = data.get("memory", {})
     memory_enabled = memory_table.get("enabled", False)
     if type(memory_enabled) is not bool:
@@ -212,12 +236,13 @@ def load_config(path: Path) -> Config:
         trust_project=trust,
         skills_enabled=skills,
         extensions_enabled=extensions,
-        extension_paths=tuple(location(v, "resources.extension_paths") for v in extension_paths),
+        extension_paths=resolved_paths,
         project_extensions_enabled=project,
         auto_compact_enabled=auto,
         alwayson_enabled=alwayson,
         alwayson_timezone=timezone,
         memory=memory,
+        profile=cast(Profile, profile),
     )
     token = text("telegram", "token")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):

@@ -15,6 +15,8 @@ context_window_tokens = 1000000
 max_output_tokens = 16384
 
 [runtime]
+# 必填：personal 使用 Karo 和最小权限；要使用原生编码工具，显式选 coding。
+profile = "personal"
 # 相对路径基于“私有配置文件”所在目录，而非此示例所在目录。
 cwd = "."
 data_dir = "~/.tau-personal-coding"

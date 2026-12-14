@@ -216,6 +216,7 @@ name="fake"
 base_url="https://model.invalid/v1"
 context_window_tokens=1000000
 [runtime]
+profile="coding"
 cwd="work"
 data_dir="state"
 approvals_enabled="""

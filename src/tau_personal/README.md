@@ -1,6 +1,6 @@
 # Tau CodingSession Telegram Bot
 
-通过 Telegram 操作原生 Tau `CodingSession`：在配置的工作目录中读写代码、运行命令、管理和恢复会话。提供本地记忆、Always-On 定时任务和只读 MCP 作为可选能力。另有独立的纯对话 Web SDK；V3 审批目前仅供显式装配的 SDK 使用。
+通过 Telegram 使用原生 Tau `CodingSession`。`personal` 提供中文个人助理 Karo，`coding` 显式开放原生编码能力；两者共享原生会话管理。记忆、Always-On 定时任务和只读 MCP 是可选能力。另有独立的纯对话 Web SDK；V3 审批仅供显式装配的 SDK 使用。
 
 ## 边界
 
@@ -242,6 +242,15 @@ TZ=UTC PYTHONPATH=src uv run pytest tests src/tau_personal/tests
 
 ## 显式配置与启动（由用户操作）
 
+`[runtime].profile` 必填。旧配置未声明该字段时，`--check-config` 会在离线检查中拒绝，不自动迁移，也不静默打开编码工具。
+
+| Profile | 人格 | 模型可用工具 |
+| --- | --- | --- |
+| `personal`（公开样例推荐） | 中文个人助理 Karo | 默认无工具；仅按显式配置追加记忆、定时、官方只读 MCP。无原生 `read`、`write`、`edit`、`bash`，也不扫描用户或项目扩展目录。 |
+| `coding` | Tau 原生编码提示词 | 原生编码工具及显式启用的扩展。Skills 和项目资源仍用现有开关。 |
+
+`personal` 拒绝 `resources.trust_project`、`project_extensions_enabled` 和 `skills_enabled`。若启用扩展，`extension_paths` 只能指向本仓库官方只读 `src/tau_personal/extensions/mcp_tools.py`（按解析后的实际路径核对）。工具权限由宿主白名单执行，不由人格授予。两种 Profile 实际启动都必须传 `--allow-host-tools`；这是对非沙箱宿主边界的确认，不会为 `personal` 额外打开编码工具。纯对话 Web 与 V3 受管 SDK 独立装配，不受 Telegram Profile 选择影响。
+
 ```bash
 # 将此私有文件加入本地 .git/info/exclude；本工作区已设置，其他 clone 需自行设置。
 cp -n src/tau_personal/examples/config.toml tau-personal-coding.toml
@@ -261,9 +270,9 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 本地队列独立于 Agent（1 active + 8 pending），仍要求 owner 私聊并走同一去重和 outbox。命令及结果不进入原生对话；结果仍经 Telegram 并保留在渠道记录。`/cancel` 不取消本地操作，投递未知不重做操作。
 
-默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
+`coding` 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式配置 `[resources]`；项目扩展同时要求 `trust_project`、`extensions_enabled` 和 `project_extensions_enabled`。Headless NullUiBridge 不支持选择、确认或 TUI 组件，也不会自动转发任意扩展通知。尚不开放 `/reload`、`/model`、`/local` 等扩展交互命令。
 
-## 可选：Telegram 只读 MCP（编码模式）
+## 可选：Telegram 只读 MCP
 
 默认未启用。仅使用下列 Personal Agent 入口，不要在 Bot 里直接加载通用
 `extensions/tau_mcp/`（通用入口另有用户/项目配置发现和交互命令）。从仓库根安装可选依赖：

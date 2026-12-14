@@ -46,6 +46,52 @@ from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_t
 from tau_personal.runtime.timezones import parse_zone
 
 Operation = Literal["prompt", "compact", "new", "resume"]
+Profile = Literal["personal", "coding"]
+_PERSONAL_ROOT = Path(__file__).resolve().parents[1]
+_PERSONAL_MCP_ENTRY = _PERSONAL_ROOT / "extensions" / "mcp_tools.py"
+
+
+class PersonalResourceError(ValueError):
+    def __init__(self, field: str) -> None:
+        self.field = field
+        super().__init__(f"Personal profile disallows {field}")
+
+
+def personal_extension_paths(
+    *,
+    trust_project: bool,
+    project_extensions_enabled: bool,
+    skills_enabled: bool,
+    extensions_enabled: bool,
+    extension_paths: tuple[Path, ...],
+) -> tuple[Path, ...]:
+    """Validate the explicit resource policy for TOML and direct SDK callers."""
+    for field, value in (
+        ("resources.trust_project", trust_project),
+        ("resources.project_extensions_enabled", project_extensions_enabled),
+        ("resources.skills_enabled", skills_enabled),
+    ):
+        if value is not False:
+            raise PersonalResourceError(field)
+    field = "resources.extension_paths"
+    if type(extensions_enabled) is not bool:
+        raise PersonalResourceError("resources.extensions_enabled")
+    if not extensions_enabled and not extension_paths:
+        return ()
+    if not extensions_enabled or not extension_paths:
+        raise PersonalResourceError(field)
+    try:
+        official = _PERSONAL_MCP_ENTRY.resolve(strict=True)
+        valid = official.is_file() and all(
+            isinstance(path, Path) and path.resolve(strict=True) == official
+            for path in extension_paths
+        )
+    except (OSError, RuntimeError, ValueError):
+        raise PersonalResourceError(field) from None
+    if not valid:
+        raise PersonalResourceError(field)
+    # Store the verified canonical target, not the caller's potentially mutable alias.
+    return (official,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,17 +111,21 @@ class HostSettings:
     alwayson_timezone: str | None = None
     memory: MemoryConfig | None = None
     passive_web: bool = False
+    profile: Profile = "coding"  # Preserve direct SDK callers; Telegram TOML requires selection.
 
     @property
     def tau_paths(self) -> TauPaths:
         return TauPaths(home=self.data_dir / "tau", agents_home=self.data_dir / "agents")
 
     def __post_init__(self) -> None:
+        if self.profile not in ("personal", "coding"):
+            raise ValueError("Invalid runtime.profile")
         if (
             type(self.passive_web) is not bool
             or self.passive_web
             and (
-                self.alwayson_enabled
+                self.profile == "personal"
+                or self.alwayson_enabled
                 or self.skills_enabled
                 or self.extensions_enabled
                 or self.auto_compact_enabled
@@ -84,6 +134,15 @@ class HostSettings:
             )
         ):
             raise ValueError("Invalid passive Web profile")
+        if self.profile == "personal":
+            paths = personal_extension_paths(
+                trust_project=self.trust_project,
+                project_extensions_enabled=self.project_extensions_enabled,
+                skills_enabled=self.skills_enabled,
+                extensions_enabled=self.extensions_enabled,
+                extension_paths=self.extension_paths,
+            )
+            object.__setattr__(self, "extension_paths", paths)
         if type(self.alwayson_enabled) is not bool:
             raise ValueError("Invalid always-on switch")
         if self.alwayson_timezone is not None:
@@ -212,11 +271,18 @@ class CodingSessionHost:
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
-        custom_prompt = (
-            (Path(__file__).parents[1] / "prompts" / "web_agent.md").read_text(encoding="utf-8")
-            if settings.passive_web
-            else None
-        )
+        personal = settings.profile == "personal" and self.approvals is None
+        custom_prompt = None
+        if settings.passive_web:
+            custom_prompt = (_PERSONAL_ROOT / "prompts" / "web_agent.md").read_text(
+                encoding="utf-8"
+            )
+        elif personal:
+            custom_prompt = (_PERSONAL_ROOT / "prompts" / "personal_agent.md").read_text(
+                encoding="utf-8"
+            )
+            if not custom_prompt.strip():
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
         archived = False
         if session_id is not None:
             record = self.manager.get_session(session_id, cwd=settings.cwd)
@@ -274,6 +340,8 @@ class CodingSessionHost:
             allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
         if settings.memory is not None:
             allowed.update({"memory_save", "memory_manage", "memory_add_rule"})
+        if personal and settings.extension_paths:
+            allowed.add("mcp")
         owner = (
             ConsolidationOwner(self.memory, self.consolidator)
             if self.memory is not None
@@ -306,13 +374,16 @@ class CodingSessionHost:
             trust_override="approve" if settings.trust_project else "decline",
             trust_interactive=False,
             skills_enabled=settings.skills_enabled,
-            extensions_enabled=settings.extensions_enabled,
+            # Explicit paths still load; personal must never scan ambient extension directories.
+            extensions_enabled=settings.extensions_enabled and not personal,
             extension_paths=extra_paths,
             allowed_tool_names=(
                 frozenset(allowed | self.approvals.registry.names)
                 if self.approvals is not None
                 else frozenset()
                 if settings.passive_web
+                else frozenset(allowed)
+                if personal
                 else None
             ),
             project_extensions_enabled=settings.project_extensions_enabled,
@@ -329,6 +400,8 @@ class CodingSessionHost:
             await prepared.abort()
             raise
         try:
+            if personal and {tool.name for tool in session.tools} != allowed:
+                raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
             if self.approvals is not None and (
                 session.resource_diagnostics
                 or not self.approvals.registry.names <= {tool.name for tool in session.tools}

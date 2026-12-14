@@ -132,7 +132,7 @@ async def test_product_switch_stays_closed_without_real_audited_registry_or_live
 ) -> None:
     # SDK acceptance does not silently turn an incomplete TOML into a product profile.
     path = tmp_path / "synthetic.toml"
-    path.write_text("[runtime]\napprovals_enabled=true\n")
+    path.write_text('[runtime]\nprofile="coding"\napprovals_enabled=true\n')
     with pytest.raises(ConfigError) as error:
         load_config(path)
     assert error.value.diagnostic.reason == Reason.APPROVAL_NOT_READY

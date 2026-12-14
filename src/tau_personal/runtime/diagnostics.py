@@ -90,6 +90,7 @@ CONFIG_FIELDS = frozenset(
         "model.max_output_tokens",
         "runtime.cwd",
         "runtime.data_dir",
+        "runtime.profile",
         "runtime.alwayson_enabled",
         "runtime.alwayson_timezone",
         "runtime.approvals_enabled",

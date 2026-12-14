@@ -23,6 +23,7 @@ base_url = "https://model.invalid/v1"
 context_window_tokens = 1000000
 max_output_tokens = 16384
 [runtime]
+profile = "coding"
 cwd = "work"
 data_dir = "state"
 """)
