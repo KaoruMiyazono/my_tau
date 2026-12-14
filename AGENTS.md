@@ -69,13 +69,13 @@ Do not let Textual become a dependency of the reusable agent harness.
 
 ## Documentation Expectations
 
-Each substantial phase should leave behind beginner-friendly notes under `dev-notes/` (build journals, design docs, ADRs), explaining:
+Each substantial Personal Agent phase should leave a note under
+`src/tau_personal/dev-notes/`, explaining:
 
 - what was added
 - why it exists
 - how it maps to Pi's design
 - how to test or use it
 
-When a phase adds or changes user-facing behavior, also update the published docs
-under `website/content/` (the "Use Tau" guides and reference).
+When a phase changes Personal Agent behavior, update `src/tau_personal/README.md`.
 

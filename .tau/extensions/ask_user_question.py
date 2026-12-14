@@ -2,7 +2,7 @@
 
 Install by copying into `~/.tau/extensions/`, or run:
 
-    tau -e examples/extensions/ask_user_question.py
+    tau -e .tau/extensions/ask_user_question.py
 """
 
 from collections.abc import Mapping

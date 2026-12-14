@@ -19,7 +19,9 @@ from tau_coding.extensions import ExtensionRuntime, NullUiBridge
 
 pytestmark = pytest.mark.anyio
 
-EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "extensions"
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = ROOT / "src/tau_coding/data/examples/extensions"
+PERMISSION_GATE = ROOT / "tests/fixtures/permission_gate.py"
 
 
 @pytest.fixture
@@ -27,7 +29,9 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-def _runtime_with_examples(tmp_path: Path, *names: str) -> ExtensionRuntime:
+def _runtime_with_examples(
+    tmp_path: Path, *names: str, extra_paths: tuple[Path, ...] = ()
+) -> ExtensionRuntime:
     runtime = ExtensionRuntime()
     runtime.load(
         TauResourcePaths(
@@ -35,7 +39,7 @@ def _runtime_with_examples(tmp_path: Path, *names: str) -> ExtensionRuntime:
             cwd=tmp_path / "project",
             agents_root=tmp_path / "home-agents",
         ),
-        extra_paths=tuple(EXAMPLES_DIR / name for name in names),
+        extra_paths=(*[EXAMPLES_DIR / name for name in names], *extra_paths),
         include_resource_dirs=False,
     )
     assert not [diag for diag in runtime.diagnostics if diag.severity == "error"]
@@ -90,17 +94,17 @@ def test_shipped_examples_load(tmp_path: Path) -> None:
         tmp_path,
         "ask_user_question.py",
         "hello_tool.py",
-        "permission_gate.py",
         "prompt_section.py",
         "sidebar_status.py",
+        extra_paths=(PERMISSION_GATE,),
     )
 
     assert runtime.extension_names == (
         "ask_user_question",
         "hello_tool",
-        "permission_gate",
         "prompt_section",
         "sidebar_status",
+        "permission_gate",
     )
     assert [tool.name for tool in runtime.extension_tools] == [
         "ask_user_question",
@@ -184,7 +188,7 @@ async def test_hello_tool_defaults_to_world(tmp_path: Path) -> None:
     ],
 )
 async def test_permission_gate_blocks_dangerous_bash(tmp_path: Path, command: str) -> None:
-    runtime = _runtime_with_examples(tmp_path, "permission_gate.py")
+    runtime = _runtime_with_examples(tmp_path, extra_paths=(PERMISSION_GATE,))
     bash, executed = _fake_tool("bash")
     wrapped = runtime.compose_tools([bash])[0]
 
@@ -205,7 +209,7 @@ async def test_permission_gate_blocks_dangerous_bash(tmp_path: Path, command: st
     ],
 )
 async def test_permission_gate_allows_safe_bash(tmp_path: Path, command: str) -> None:
-    runtime = _runtime_with_examples(tmp_path, "permission_gate.py")
+    runtime = _runtime_with_examples(tmp_path, extra_paths=(PERMISSION_GATE,))
     bash, executed = _fake_tool("bash")
     wrapped = runtime.compose_tools([bash])[0]
 
@@ -216,7 +220,7 @@ async def test_permission_gate_allows_safe_bash(tmp_path: Path, command: str) ->
 
 
 async def test_permission_gate_ignores_other_tools(tmp_path: Path) -> None:
-    runtime = _runtime_with_examples(tmp_path, "permission_gate.py")
+    runtime = _runtime_with_examples(tmp_path, extra_paths=(PERMISSION_GATE,))
     write, executed = _fake_tool("write")
     wrapped = runtime.compose_tools([write])[0]
 

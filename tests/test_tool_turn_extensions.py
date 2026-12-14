@@ -13,8 +13,7 @@ from tau_coding.extensions import ExtensionRuntime
 
 pytestmark = pytest.mark.anyio
 ROOT = Path(__file__).resolve().parent.parent
-EXAMPLE = ROOT / "examples/extensions/structured_output.py"
-INSTALLED_EXAMPLE = ROOT / "src/tau_coding/data/examples/extensions/structured_output.py"
+EXAMPLE = ROOT / "src/tau_coding/data/examples/extensions/structured_output.py"
 RESULT = {"headline": "Complete", "summary": "All checks passed.", "actionItems": ["Ship it"]}
 
 
@@ -39,10 +38,6 @@ def _config(tmp_path: Path, provider: FakeProvider, *extra_paths: Path) -> Codin
         extension_paths=(EXAMPLE, *extra_paths),
         auto_compact_enabled=False,
     )
-
-
-def test_structured_output_example_matches_installed_copy() -> None:
-    assert EXAMPLE.read_text() == INSTALLED_EXAMPLE.read_text()
 
 
 async def test_submitted_result_ends_session_run_and_survives_resume(tmp_path: Path) -> None:
@@ -116,7 +111,7 @@ async def test_installed_example_loads_through_real_runtime(tmp_path: Path) -> N
     runtime = ExtensionRuntime()
     runtime.load(
         TauResourcePaths(root=tmp_path / "home", agents_root=tmp_path / "agents"),
-        extra_paths=(INSTALLED_EXAMPLE,),
+        extra_paths=(EXAMPLE,),
         include_resource_dirs=False,
     )
     assert not [diagnostic for diagnostic in runtime.diagnostics if diagnostic.severity == "error"]

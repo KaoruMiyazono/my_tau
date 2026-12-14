@@ -1,6 +1,7 @@
-<p align="center">
-  <img src="docs/assets/tau-header.svg" alt="Tau — a Python coding-agent harness inspired by Pi" width="100%" />
-</p>
+# my_tau
+
+This fork hosts a [Telegram Personal Agent](src/tau_personal/README.md) built on
+Tau 0.4.12. See that guide for setup, safety boundaries, and offline tests.
 
 <p align="center">
   <strong>A small, readable terminal coding agent — and a working example of how coding agents are built.</strong>
@@ -197,8 +198,8 @@ Tau follows a few rules:
   executor returning a structured result.
 - **Sessions are durable and inspectable.** History is append-only JSONL; active
   context can be compacted without rewriting the record.
-- **Documentation follows implementation.** The public docs explain the result;
-  `dev-notes/` preserves the phase-by-phase build journal.
+- **Documentation follows implementation.** Personal Agent development is recorded in
+  [`src/tau_personal/dev-notes/`](src/tau_personal/dev-notes/).
 
 ## Use Tau as a library
 
@@ -223,7 +224,7 @@ can drive the built-in TUI, print mode, or a frontend you build yourself.
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for project philosophy, layer boundaries, testing expectations, and pull request guidelines.
+See [AGENTS.md](AGENTS.md) for layer boundaries and development guidelines.
 
 ```bash
 uv sync --dev
@@ -240,22 +241,10 @@ uv run tau
 uv run tau -p "explain this repo"
 ```
 
-Run the Astro documentation site (Node 22.12+):
-
-```bash
-cd website
-npm ci
-npm run dev
-```
-
-Open <http://localhost:4321/>. Build with `npm run build`, then
-`npm run preview` to test Pagefind search. Run `npm run check`,
-`npm run format:check`, and `npm test` (after building) for website checks.
-
 ## Documentation
 
-User docs are published at <https://twotimespi.dev/> and live in
-`website/content/`.
+The upstream Tau documentation is published at <https://twotimespi.dev/>.
+Bundled reference docs and extension examples remain in [`src/tau_coding/data/`](src/tau_coding/data/).
 
 Useful entry points:
 

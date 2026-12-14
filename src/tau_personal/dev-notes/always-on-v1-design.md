@@ -262,7 +262,7 @@ class TimerLoop:
 - 取消逻辑必须使用 `store.cancel_waiting_item()` 乐观锁条件更新，取消重复定时器时返回提示“已取消，后续不再重复”。
 
 #### 2. `src/tau_personal/extensions/alwayson_tools.py`
-遵循 [watch_tools.py](file:///Users/zhengzhiyong/Desktop/work/my_tau/src/tau_personal/extensions/watch_tools.py) 的完全一致风格，通过 `setup(tau: ExtensionAPI)` 注册 3 个原生 `AgentTool`：
+遵循 [watch_tools.py](../extensions/watch_tools.py) 的完全一致风格，通过 `setup(tau: ExtensionAPI)` 注册 3 个原生 `AgentTool`：
 
 | 工具名 | 参数 | 行为与防呆要求 |
 | :--- | :--- | :--- |
@@ -272,7 +272,7 @@ class TimerLoop:
 
 #### 3. 上下文注入与 `host.py` 装配
 - 新增 `src/tau_personal/runtime/alwayson_environment.py`（参考 `watch_environment.py` 模式），在 `CodingSessionHost._prepare()` 期间把当前 `store` 句柄（或 `db_path` + `wake_callback` + `current_run_id` 上下文）注入给 `alwayson_tools.py`，**绝不把数据库连接塞进系统环境变量**，使用进程内 `contextvars.ContextVar` 或模块级绑定上下文（单线程 `asyncio` 下天然安全）。
-- 在 [host.py](file:///Users/zhengzhiyong/Desktop/work/my_tau/src/tau_personal/runtime/host.py#L159-L195) 中：
+- 在 [host.py](../runtime/host.py) 中：
   - 将 `alwayson_tools.py` 加入 `extra_paths`（健康模式与编码模式均可用，前提是 `alwayson_enabled=True`）；
   - 在 `health_mode` 的 `allowed_tool_names` 白名单中增加 `"schedule_task"`、`"list_waiting"`、`"cancel_waiting"`，即：
     `frozenset({"watch_status", "health_summary", "schedule_task", "list_waiting", "cancel_waiting"})`。

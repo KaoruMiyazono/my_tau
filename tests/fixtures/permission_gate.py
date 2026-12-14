@@ -3,9 +3,7 @@
 Demonstrates the `tool_call` hook: return a blocking result and the tool
 never executes; the model sees the block reason instead.
 
-Install by copying into `~/.tau/extensions/`, or run:
-
-    tau -e examples/extensions/permission_gate.py
+This fixture is loaded by the extension runtime tests.
 """
 
 import re

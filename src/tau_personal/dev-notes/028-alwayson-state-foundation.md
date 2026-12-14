@@ -2,7 +2,7 @@
 
 ## 目标与开发前基线
 
-用户要求按 `docs/always_on_v1_design.md` 开发，并先做 Git 提交。
+用户要求按 [Always-On V1 设计稿](always-on-v1-design.md) 开发，并先做 Git 提交。
 
 - 先提交设计文档：`2257b3d docs(personal): checkpoint always-on v1 design before implementation`。
 - 本切片仅完成设计 Step 1：三张状态表、全部核心 CRUD/事务方法、旧库兼容和离线验证。
