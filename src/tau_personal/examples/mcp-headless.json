@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "catalog": {
+      "url": "https://mcp.example.invalid/mcp",
+      "transport": "streamable-http",
+      "lifecycle": "lazy",
+      "includeTools": ["lookup"],
+      "approveTools": "none"
+    }
+  }
+}

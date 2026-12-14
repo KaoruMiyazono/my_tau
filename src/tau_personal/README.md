@@ -276,6 +276,41 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
+## 可选：Telegram 只读 MCP（编码模式）
+
+默认未启用。仅使用下列 Personal Agent 入口，不要在 Bot 里直接加载通用
+`extensions/tau_mcp/`（通用入口另有用户/项目配置发现和交互命令）。从仓库根安装可选依赖：
+
+```bash
+uv sync --locked --extra mcp
+```
+
+在现有的**私有** TOML `[resources]` 段显式设置（路径相对该 TOML）：
+
+```toml
+extensions_enabled = true
+extension_paths = ["src/tau_personal/extensions/mcp_tools.py"]
+project_extensions_enabled = false
+```
+
+将 [公开样例](examples/mcp-headless.json) 复制为 Bot 的 `<runtime.data_dir>/tau/mcp-headless.json`，
+权限设为 `0600`，由操作者明确选择一台受信服务及一个确实没有写入/执行副作用的工具。
+配置文件不要提交；样例域名 `.invalid` 不会连到真实服务。此入口不读取通用用户/项目 MCP 配置；
+仅允许一台 lazy 服务和一个精确 `includeTools` 名称，不支持通配符、Direct Tools 或 OAuth。
+必须在实时工具目录中标注 `readOnlyHint: true`，且不能标注 `destructiveHint: true`；
+注解是服务自报，不证明工具真的只读。缺少 `approveTools` 默认要求批准，非法策略导致配置拒绝；
+在 headless 环境，匹配到需要批准的调用直接拒绝。样例的 `"none"` 只适用于你已核验并显式允许的那个工具。
+
+本地做配置结构检查时用 `PYTHONPATH=src:. uv run --locked --extra mcp python -m tau_personal --config 私有配置.toml --check-config`；
+这**不**读取 MCP JSON、不验证服务。实际启动沿用上面的模块入口和显式许可，同样加 `PYTHONPATH=src:.` 和 `--extra mcp`。
+Telegram 不转发 `/mcp`、`/mcp-auth` 或任意扩展命令。可用普通消息要求调用配置的工具；模型可用 `mcp({})` 查看已配置名称，
+再用精确 `server` / `tool` / `args` 调用。此模式不读取服务器 Prompts/Resources、不发布工作区 Roots，
+交互式 Elicitation 拒绝；腕表、被动 Web 和审批 profile 的既有权限不变。
+
+只配可信服务：参数会外发到 MCP，工具结果可能进入模型、原生会话和 Telegram；较长文本的完整结果可能写入临时文件。
+本地 stdio 服务仍有宿主进程权限，不是沙箱；只传其显式环境以及 SDK 的基础环境，而非整个 Bot 环境。
+仅用合成服务、Mock Telegram 和 Fake Provider 离线验收；未启用真实配置、远程 MCP 或付费模型。
+
 ## 可选腕表健康模式
 
 新私有配置的 `[runtime]` 可显式添加 `watch_data_root` 和 `system_prompt_file`（相对配置文件解析）。任一字段存在即启用健康模式，LLM 工具 allow-list 默认只允许 `watch_status` / `health_summary`；显式开启 always-on 后再增加三个平台定时/待办工具，仍不提供 read/write/edit/bash。未配置时原 coding 模式不变。**应用不再限于分析：还可显式启用后台实时采集服务**，由已有采集器持续接收/存储数据，不依赖 LLM 循环或当前是否有聊天请求。未启用采集服务时仍可只读查询已有外部数据。
