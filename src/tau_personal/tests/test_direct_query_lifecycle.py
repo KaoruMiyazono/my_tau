@@ -1,17 +1,32 @@
 import asyncio
 import threading
+from collections.abc import Callable
 
 import pytest
 
 from tau_ai import FakeProvider
 from tau_personal.channels.telegram.app import Application
-from tau_personal.runtime import direct_queries
 from tau_personal.runtime.diagnostics import SafeFailure
-from tau_personal.tests.collector_fixture import until
+from tau_personal.runtime.direct_queries import QueryOperation
+from tau_personal.runtime.host import RunResult
+from tau_personal.runtime.memory_runtime import in_thread
 from tau_personal.tests.test_direct_commands import close, final, idle, opened
 from tau_personal.tests.test_frontend import Peer, update
-from tau_personal.tests.test_health_summary import DAY, make_csv
 from tau_personal.tests.test_host import done, settings
+
+
+async def until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(3):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def inject_local_query(monkeypatch: pytest.MonkeyPatch, operation: Callable[[None], str]) -> None:
+    async def query(self: Application, kind: QueryOperation, text: str) -> RunResult:
+        assert kind == "waiting"
+        return RunResult(True, await in_thread(lambda: operation(None)))
+
+    monkeypatch.setattr(Application, "_query", query)
 
 
 @pytest.mark.anyio
@@ -32,12 +47,10 @@ async def test_direct_query_does_not_wait_for_model_or_enter_existing_native_his
 
             return stream()
 
-    root = tmp_path / "watch"
-    make_csv(root, [dict(step=120)], uid="u1")
     peer = Peer()
     provider = Blocking()
     app = Application(
-        settings(tmp_path, watch_data_root=root),
+        settings(tmp_path),
         provider,
         peer.api,
         user_id=7,
@@ -51,9 +64,9 @@ async def test_direct_query_does_not_wait_for_model_or_enter_existing_native_his
         host = app.worker.host
         before = tuple(host.session.messages)
         route = app.store.current_session
-        await app.handle(update(2, "/health " + DAY + " u1"))
+        await app.handle(update(2, "/waiting"))
         await idle(app)
-        assert "步数最新有效累计读数：120 步" in final(app, 2)
+        assert "未调用模型" in final(app, 2)
         assert app.worker.active is not None and not app.worker.active.done()
         assert len(provider.calls) == 1 and tuple(host.session.messages) == before
         assert app.store.current_session == route and app.query_worker.host is None
@@ -76,14 +89,14 @@ async def test_queue_bound_and_close_drain_one_thread_before_store_shutdown(tmp_
         release.wait(5)
         return "synthetic status"
 
-    monkeypatch.setattr(direct_queries, "watch_status", blocked)
+    inject_local_query(monkeypatch, blocked)
     app, peer, provider = await opened(tmp_path)
     closing = None
     try:
-        await app.handle(update(1, "/watch"))
+        await app.handle(update(1, "/waiting"))
         await until(begun.is_set)
         for mid in range(2, 11):
-            await app.handle(update(mid, "/watch"))
+            await app.handle(update(mid, "/waiting"))
         assert app.query_worker.queue.qsize() == 8 and "队列已满" in final(app, 10)
         closing = asyncio.create_task(app.aclose())
         await asyncio.sleep(0.03)
@@ -116,18 +129,18 @@ async def test_query_timeout_does_not_admit_second_read_until_first_thread_drain
         release.wait(5)
         return "synthetic status"
 
-    monkeypatch.setattr(direct_queries, "watch_status", blocked)
+    inject_local_query(monkeypatch, blocked)
     app, peer, provider = await opened(tmp_path)
     app.query_worker.timeout = 0.03
     try:
-        await app.handle(update(1, "/watch"))
+        await app.handle(update(1, "/waiting"))
         await until(begun.is_set)
-        await app.handle(update(2, "/watch"))
+        await app.handle(update(2, "/waiting"))
         await asyncio.sleep(0.08)
         assert reads == ["read"] and app.query_worker.queue.qsize() == 1
         release.set()
         await idle(app)
-        assert "本地查询超时" in final(app, 1) and "未调用模型" in final(app, 1)
+        assert "本地操作超时" in final(app, 1) and "未调用模型" in final(app, 1)
         assert "费用" not in final(app, 1) and "synthetic status" in final(app, 2)
         assert reads == ["read", "read"] and not provider.calls
     finally:
@@ -137,16 +150,14 @@ async def test_query_timeout_does_not_admit_second_read_until_first_thread_drain
 
 @pytest.mark.anyio
 async def test_restart_recovers_unfinished_query_without_rereading_source(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        direct_queries, "watch_status", lambda root: pytest.fail("Restart replayed query")
-    )
+    inject_local_query(monkeypatch, lambda _: pytest.fail("Restart replayed query"))
     app, peer, _ = await opened(tmp_path)
-    app.store.claim(9, "watch", "")
+    app.store.claim(9, "waiting", "")
     app.store.started(9)
     await close(app, peer)
     restored, peer, provider = await opened(tmp_path)
     try:
-        await restored.handle(update(9, "/watch"))
+        await restored.handle(update(9, "/waiting"))
         await idle(restored)
         text = final(restored, 9)
         assert "未自动重新读取" in text and "未调用模型" in text
@@ -157,13 +168,11 @@ async def test_restart_recovers_unfinished_query_without_rereading_source(tmp_pa
 
 @pytest.mark.anyio
 async def test_workers_reject_cross_mode_operations_without_loading_agent(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        direct_queries, "watch_status", lambda root: pytest.fail("Wrong queue read")
-    )
+    inject_local_query(monkeypatch, lambda _: pytest.fail("Wrong queue read"))
     app, peer, provider = await opened(tmp_path)
     try:
         app.query_worker.submit(1, "prompt", "must not create second Agent")
-        app.worker.submit(2, "watch", "")
+        app.worker.submit(2, "waiting", "")
         await idle(app)
         assert "不属于当前执行队列" in final(app, 1) and "不属于当前执行队列" in final(app, 2)
         assert not provider.calls and app.worker.host is None and app.query_worker.host is None
@@ -195,7 +204,7 @@ async def test_query_owner_failure_is_supervised_and_stops_frontend(tmp_path, mo
     task = asyncio.create_task(app.run())
     try:
         await until(lambda: app.query_worker is not None and app.query_worker.runner is not None)
-        await app.handle(update(1, "/watch"))
+        await app.handle(update(1, "/waiting"))
         with pytest.raises(SafeFailure) as caught:
             await asyncio.wait_for(task, 3)
         assert (
@@ -232,10 +241,10 @@ async def test_cancel_command_does_not_cancel_independent_query(tmp_path, monkey
         release.wait(5)
         return "synthetic status"
 
-    monkeypatch.setattr(direct_queries, "watch_status", blocked)
+    inject_local_query(monkeypatch, blocked)
     app, peer, provider = await opened(tmp_path)
     try:
-        await app.handle(update(1, "/watch"))
+        await app.handle(update(1, "/waiting"))
         await until(begun.is_set)
         await app.handle(update(2, "/cancel"))
         assert "Agent 操作" in final(app, 2)

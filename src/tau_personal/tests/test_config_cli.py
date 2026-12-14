@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import pytest
 
@@ -6,7 +7,7 @@ from tau_personal.application.cli import main, process_lock
 from tau_personal.application.config import ConfigError, load_config
 
 
-def config_file(tmp_path):
+def config_file(tmp_path: Path) -> Path:
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
     path = tmp_path / "private.toml"
@@ -62,6 +63,25 @@ def test_invalid_config_has_no_secret_error_body(tmp_path, old, new):
     with pytest.raises(ConfigError) as caught:
         load_config(path)
     assert "SYNTHETIC" not in str(caught.value)
+    assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "tail"),
+    [
+        ("runtime.watch_data_root", 'watch_data_root = "SYNTHETIC_PRIVATE"'),
+        ("runtime.system_prompt_file", 'system_prompt_file = "SYNTHETIC_PRIVATE.md"'),
+        ("collector", "[collector]\nenabled = false"),
+    ],
+)
+def test_old_health_config_fails_closed_even_when_collector_disabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str, tail: str
+) -> None:
+    path = config_file(tmp_path)
+    path.write_text(path.read_text() + tail + "\n")
+    assert main(["--config", str(path), "--check-config"]) == 1
+    output = capsys.readouterr().err
+    assert field in output and "旧腕表配置已停用" in output and "SYNTHETIC" not in output
     assert not (tmp_path / "state").exists()
 
 

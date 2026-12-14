@@ -10,9 +10,7 @@ from urllib.parse import urlsplit
 
 from tau_personal.memory import MemoryConfig, MemoryScope
 from tau_personal.memory.models import MemoryFailure
-from tau_personal.runtime.collector_settings import CollectorSettings
-from tau_personal.runtime.diagnostics import Diagnostic, Reason, SafeFailure, Stage
-from tau_personal.runtime.health_prompt import load_health_prompt
+from tau_personal.runtime.diagnostics import Diagnostic, Reason, Stage
 from tau_personal.runtime.host import HostSettings
 from tau_personal.runtime.timezones import parse_zone
 
@@ -31,7 +29,6 @@ class Config:
     chat_id: int
     base_url: str = field(repr=False)
     host: HostSettings
-    collector: CollectorSettings | None = None
 
 
 def load_config(path: Path) -> Config:
@@ -45,19 +42,23 @@ def load_config(path: Path) -> Config:
         data = tomllib.loads(raw)
     except ValueError:
         raise ConfigError(reason=Reason.TOML) from None
+    runtime = data.get("runtime", {})
+    if "collector" in data:
+        raise ConfigError("collector", Reason.RETIRED_HEALTH)
+    if isinstance(runtime, dict):
+        for key in ("watch_data_root", "system_prompt_file"):
+            if key in runtime:
+                raise ConfigError(f"runtime.{key}", Reason.RETIRED_HEALTH)
     expected = {
         "telegram": {"token", "user_id", "chat_id"},
         "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
         "runtime": {
             "cwd",
             "data_dir",
-            "watch_data_root",
-            "system_prompt_file",
             "alwayson_enabled",
             "alwayson_timezone",
             "approvals_enabled",
         },
-        "collector": {"enabled", "entrypoint", "config_file"},
         "memory": {
             "enabled",
             "root",
@@ -145,23 +146,6 @@ def load_config(path: Path) -> Config:
         raise ConfigError("runtime.cwd", Reason.INVALID)
     if home == cwd or home.is_relative_to(cwd):
         raise ConfigError("runtime.data_dir", Reason.INVALID)
-    runtime = data.get("runtime", {})
-    watch = (
-        location(text("runtime", "watch_data_root"), "runtime.watch_data_root")
-        if "watch_data_root" in runtime
-        else None
-    )
-    prompt = (
-        location(text("runtime", "system_prompt_file"), "runtime.system_prompt_file")
-        if "system_prompt_file" in runtime
-        else None
-    )
-    if watch is not None and (home.is_relative_to(watch) or watch.is_relative_to(home)):
-        raise ConfigError("runtime.watch_data_root", Reason.INVALID)
-    try:
-        load_health_prompt(prompt, watch_root=watch)
-    except SafeFailure as error:
-        raise ConfigError("runtime.system_prompt_file", error.diagnostic.reason) from None
     alwayson = runtime.get("alwayson_enabled", False)
     if type(alwayson) is not bool:
         raise ConfigError("runtime.alwayson_enabled", Reason.INVALID)
@@ -212,12 +196,7 @@ def load_config(path: Path) -> Config:
     if memory_enabled:
         if memory_root is None or memory_owner is None:
             raise ConfigError("memory", Reason.EMPTY)
-        if (
-            memory_root.is_relative_to(cwd)
-            or cwd.is_relative_to(memory_root)
-            or watch is not None
-            and (memory_root.is_relative_to(watch) or watch.is_relative_to(memory_root))
-        ):
+        if memory_root.is_relative_to(cwd) or cwd.is_relative_to(memory_root):
             raise ConfigError("memory.root", Reason.INVALID)
         try:
             memory = MemoryConfig(
@@ -242,32 +221,10 @@ def load_config(path: Path) -> Config:
         extension_paths=tuple(location(v, "resources.extension_paths") for v in extension_paths),
         project_extensions_enabled=project,
         auto_compact_enabled=auto,
-        watch_data_root=watch,
-        system_prompt_file=prompt,
         alwayson_enabled=alwayson,
         alwayson_timezone=timezone,
         memory=memory,
     )
-    collection = data.get("collector", {})
-    enabled = collection.get("enabled", False)
-    if type(enabled) is not bool:
-        raise ConfigError("collector.enabled", Reason.INVALID)
-    collector = None
-    # Validate declared path types even while disabled, without reading target files.
-    paths = {
-        key: location(text("collector", key), f"collector.{key}")
-        for key in ("entrypoint", "config_file")
-        if key in collection
-    }
-    if enabled:
-        if watch is None:
-            raise ConfigError("runtime.watch_data_root", Reason.EMPTY)
-        for key in ("entrypoint", "config_file"):
-            if key not in paths:
-                raise ConfigError(f"collector.{key}", Reason.EMPTY)
-            if not paths[key].is_file():
-                raise ConfigError(f"collector.{key}", Reason.READ)
-        collector = CollectorSettings(paths["entrypoint"], paths["config_file"], watch)
     token = text("telegram", "token")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
         raise ConfigError("telegram.token", Reason.INVALID)
@@ -278,5 +235,4 @@ def load_config(path: Path) -> Config:
         integer("telegram", "chat_id", maximum=2**52 - 1),
         url,
         settings,
-        collector,
     )

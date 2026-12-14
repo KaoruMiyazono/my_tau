@@ -23,7 +23,6 @@ class Stage(StrEnum):
     MEMORY = "本地记忆"
     POLLING = "Telegram 轮询"
     DELIVERY = "Telegram 发送"
-    COLLECTION = "后台腕表采集"
     SESSION = "原生会话准备/操作"
     MODEL = "模型调用"
     COMPACTION = "原生压缩"
@@ -55,9 +54,8 @@ class Reason(StrEnum):
     OUTPUT = "模型输出截断/达到输出限制"
     CANCELLED = "操作已取消，不代表无副作用或费用"
     TIMEOUT = "操作超时，不代表无副作用或费用"
-    QUERY_DATA = "本地采集数据读取失败或格式不可用，本条未调用模型"
-    QUERY_TIMEOUT = "本地只读查询超时，未调用模型，读取已清理"
-    QUERY_CANCELLED = "本地只读查询取消，未调用模型，不代表尚未读取文件"
+    QUERY_TIMEOUT = "本地操作超时，未调用模型，已等待清理"
+    QUERY_CANCELLED = "本地操作取消，未调用模型，不代表没有提交"
     NETWORK = "网络传输异常"
     CONFLICT = "轮询冲突，检查重复 Bot 进程或 webhook"
     STORAGE = "存储操作异常，未自动重试"
@@ -68,12 +66,7 @@ class Reason(StrEnum):
     BINDING = "Bot/owner/chat/cwd 绑定不同，不能混用状态目录"
     MISSING_SESSION = "已索引原生会话文件缺失，未偷偷新建替代"
     SESSION_TARGET = "会话编号不存在、已移除或不属于当前 Bot/工作目录，未切换"
-    COLLECTION_PERMISSION = "采集未获得显式 --allow-collection 授权，未启动"
-    COLLECTION_CHECK = "采集器预检失败或返回格式无效，未启动采集"
-    COLLECTION_ROOT = "采集输出根与健康查询根不一致，未启动采集"
-    COLLECTION_RAW = "当前仅允许健康结果采集，原始信号开关必须全部关闭"
-    COLLECTION_EXIT = "采集子进程意外退出，停止应用且未自动重启"
-    COLLECTION_CONFIG = "未启用明确的 collector 配置，不能按采集模式启动"
+    RETIRED_HEALTH = "旧腕表配置已停用；请基于当前样例准备新配置，未启动"
 
 
 CONFIG_FIELDS = frozenset(
@@ -89,9 +82,6 @@ CONFIG_FIELDS = frozenset(
         "memory.owner",
         "memory.auto_recall",
         "memory.gate_enabled",
-        "collector.enabled",
-        "collector.entrypoint",
-        "collector.config_file",
         "telegram.token",
         "telegram.user_id",
         "telegram.chat_id",

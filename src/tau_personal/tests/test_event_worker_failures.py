@@ -101,7 +101,7 @@ async def test_query_owner_remains_independent_while_event_model_is_waiting(tmp_
     direct = Worker(state, None, query=query)
     direct.start()
     try:
-        direct.submit(100, "watch", "")
+        direct.submit(100, "waiting", "")
         await direct.queue.join()
         assert state.get_event(ident).status == "claimed"
         assert (

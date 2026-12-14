@@ -156,7 +156,7 @@ async def test_native_schedule_then_timer_wakeup_silent_and_restart_no_redeliver
                             name="schedule_task",
                             arguments={
                                 "when": "2026-03-27T08:00:00Z",
-                                "note": "Watch patrol synthetic",
+                                "note": "Project review synthetic",
                                 "isolated": True,
                             },
                         )

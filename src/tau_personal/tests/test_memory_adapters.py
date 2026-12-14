@@ -40,7 +40,7 @@ class Notices(NullUiBridge):
 
 @pytest.mark.anyio
 async def test_real_native_tools_rules_static_prompt_and_sync_command(tmp_path):
-    cfg = memory_settings(tmp_path, watch_data_root=tmp_path / "watch")
+    cfg = memory_settings(tmp_path)
     provider = FakeProvider([])
     host = await CodingSessionHost.open(cfg, provider)
     old_memory = host.memory
@@ -48,8 +48,10 @@ async def test_real_native_tools_rules_static_prompt_and_sync_command(tmp_path):
         assert not host.session.resource_diagnostics
         tools = {tool.name: tool for tool in host.session.tools}
         assert set(tools) == {
-            "watch_status",
-            "health_summary",
+            "read",
+            "write",
+            "edit",
+            "bash",
             "memory_save",
             "memory_manage",
             "memory_add_rule",

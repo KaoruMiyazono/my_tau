@@ -85,14 +85,7 @@ def schedule_spec(
     clock = local.strftime("%H:%M") if repeat in {"daily", "weekdays"} else ""
     label = zone_label(zone)
     mode: SessionMode = (
-        "isolated"
-        if (
-            isolated
-            if isolated is not None
-            else repeat == "interval"
-            or note.lstrip().casefold().startswith(("watch patrol", "腕表巡检"))
-        )
-        else "main"
+        "isolated" if (isolated if isolated is not None else repeat == "interval") else "main"
     )
     if repeat == "weekdays" and local.weekday() >= 5:
         temporary = TimerRow(

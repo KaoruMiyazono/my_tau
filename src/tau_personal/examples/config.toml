@@ -23,24 +23,9 @@ data_dir = "~/.tau-personal-coding"
 alwayson_enabled = false
 # 建议显式指定 IANA 时区；省略依次使用 TZ、本地时区软链、固定 +08:00。
 # alwayson_timezone = "Asia/Shanghai"
-# 可选健康模式：健康工具仅 watch_status / health_summary，不再提供编码工具。
-# always-on 开启时另加三个平台任务工具；memory 开启时另加三个记忆工具。
-# 这些均不能写采集数据或控制进程。
-# watch_data_root = "/path/to/watch-output"
-# system_prompt_file = "src/tau_personal/prompts/health_agent.md"
-# 查询工具只读；启用下方采集服务后，由采集子进程写根目录。与 data_dir 必须互不包含。
-# 扩展仅显式加载，不暗开资源目录。
-
-# 实时采集显式 opt-in，还必须在启动命令加 --allow-collection。
-[collector]
-enabled = false
-# entrypoint = "/path/to/collector/app.py"
-# config_file = "/path/to/dedicated/settings.json"
-# 必须由操作者准备 output_directory 与 watch_data_root 一致的专用配置；不自动改采集器。
-# raw_enabled 必须全部 false；需要合法授权的账号/名单。普通 --check-config 不执行外部预检。
 
 # 多前端必须显式使用相同共享 root、逻辑 owner 和 runtime.cwd。
-# 不自动从 Telegram/Bot ID 推导 owner；不要把 root 放进工作区/腕表数据根。
+# 不自动从 Telegram/Bot ID 推导 owner；不要把 root 放进工作区。
 [memory]
 enabled = false
 # 另行启用自动召回；默认关闭，不影响显式 memory 工具。

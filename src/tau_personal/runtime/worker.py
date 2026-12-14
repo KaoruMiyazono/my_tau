@@ -25,14 +25,14 @@ from tau_personal.runtime.diagnostics import (
 from tau_personal.runtime.direct_queries import QueryOperation
 from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
 from tau_personal.runtime.progress import MAX_PROGRESS_NOTICES, Progress, ProgressKind
-from tau_personal.runtime.timers import WaitFn, iso_utc, utc_now, wait_any
+from tau_personal.runtime.timers import WaitFn, is_retired_timer_note, iso_utc, utc_now, wait_any
 from tau_personal.runtime.turn_prompts import MAX_TURN_CHARS, is_silent, render_turn_input
 
 JobOperation = Operation | QueryOperation
 EventFactory = Callable[[SessionMode, str | None], Awaitable[CodingSessionHost]]
 RoutedFactory = Callable[[Route, SessionMode, str | None], Awaitable[CodingSessionHost]]
 _AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
-_QUERY_OPERATIONS = frozenset({"watch", "health", "waiting", "memory"})
+_QUERY_OPERATIONS = frozenset({"waiting", "memory"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,8 +183,6 @@ class Worker:
                     "已接收巩固请求；单独启用并授权时可能异步调用辅助模型。"
                     if kind == "memory" and text.strip() == "consolidate"
                     else "已接收，等待本地操作；本条不调用模型。"
-                    if kind in {"waiting", "memory"}
-                    else "已接收，等待本地只读查询；本条请求不调用模型。"
                 )
                 if self.query is not None
                 else "已接收，等待执行。"
@@ -214,7 +212,7 @@ class Worker:
             reply = (
                 "当前没有正在执行的本地查询。"
                 if self.query is not None
-                else "当前没有正在执行的 Agent 操作；本地直查与后台采集不受 /cancel 影响。"
+                else "当前没有正在执行的 Agent 操作；本地操作不受 /cancel 影响。"
             )
         self.store.finish(mid, "succeeded", reply)
 
@@ -485,7 +483,7 @@ class Worker:
                     (
                         "本地记忆操作超时；已等候清理，可能已提交，请先查询，未自动重做。"
                         if job.kind == "memory"
-                        else "本地查询超时；已等待读取清理，未调用模型，未自动重查。"
+                        else "本地操作超时；已等待清理，可能已提交。未调用模型，请先查询。"
                         if self.query is not None
                         else "操作超时；已等待本地清理。外部效果/用量可能已发生。"
                     ),
@@ -502,7 +500,7 @@ class Worker:
                     (
                         "记忆请求已取消；不代表未写入或辅助巩固未运行，请先查询，未自动重做。"
                         if job.kind == "memory"
-                        else "本地查询已取消；已开始的只读读取可能已执行，未调用模型。"
+                        else "本地操作已取消；不代表未提交，请先查询，未调用模型。"
                         if self.query is not None
                         else "操作已取消；这不表示工具未执行或模型未计费。"
                     ),
@@ -533,7 +531,7 @@ class Worker:
                         job,
                         "failed",
                         (
-                            "本地查询失败；已停止继续执行，未自动重查。\n"
+                            "本地操作失败；已停止继续执行，未自动重做。\n"
                             if self.query is not None
                             else "原生会话操作失败；已停止继续执行，未自动重试。\n"
                         )
@@ -661,6 +659,9 @@ class Worker:
                 if isinstance(flow, ApprovalFlow) and flow.has_work():
                     continue
                 await self._wait(self.stop_event, self.wake_event, 30.0)
+                continue
+            if first.source == "timer" and is_retired_timer_note(first.payload.get("note")):
+                self.store.mark_events([first.id], "cancelled")
                 continue
             events = [first]
             admitting = False

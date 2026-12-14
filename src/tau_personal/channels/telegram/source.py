@@ -12,12 +12,7 @@ from tau_personal.alwayson.models import PreparedSource, Principal, VerifiedInbo
 from tau_personal.alwayson.ports import Ingress
 from tau_personal.alwayson.schema import DEFAULT_INSTANCE
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
-from tau_personal.runtime.direct_queries import (
-    HEALTH_USAGE,
-    WAITING_USAGE,
-    WATCH_USAGE,
-    health_arguments,
-)
+from tau_personal.runtime.direct_queries import WAITING_USAGE
 from tau_personal.runtime.memory_commands import USAGE as MEMORY_USAGE
 from tau_personal.runtime.memory_commands import parse_command
 
@@ -113,10 +108,10 @@ class TelegramSource:
                 not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
             ):
                 text = args[0].strip() if args else ""
-            elif kind == "watch" and not args:
-                text = ""
-            elif kind == "health" and args and health_arguments(args[0]) is not None:
-                text = " ".join(args[0].split())
+            elif kind in {"watch", "health"}:
+                return VerifiedInbound(
+                    mid, "unsupported", "", rejection="腕表命令已停用；未调用模型。"
+                )
             elif kind == "session" and (
                 not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
             ):
@@ -133,10 +128,6 @@ class TelegramSource:
                     if kind == "resume"
                     else WAITING_USAGE
                     if kind == "waiting"
-                    else WATCH_USAGE
-                    if kind == "watch"
-                    else HEALTH_USAGE
-                    if kind == "health"
                     else "不支持此命令/参数；用 /help 查看。"
                 )
                 kind = "unsupported"

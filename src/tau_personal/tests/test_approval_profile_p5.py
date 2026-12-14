@@ -28,7 +28,7 @@ from tau_personal.tests.approval_p5_fixture import ACTION, SIBLING, STAMP, call,
         "skills_enabled",
         "trust_project",
         "extension_paths",
-        "health",
+        "alwayson_disabled",
     ],
 )
 def test_unsupported_profile_combinations_refuse_before_native_or_model(
@@ -51,8 +51,8 @@ def test_unsupported_profile_combinations_refuse_before_native_or_model(
             bad = replace(cfg, skills_enabled=True)
         elif flag == "trust_project":
             bad = replace(cfg, trust_project=True)
-        elif flag == "health":
-            bad = replace(cfg, system_prompt_file=tmp_path / "synthetic-not-read.md")
+        elif flag == "alwayson_disabled":
+            bad = replace(cfg, alwayson_enabled=False)
         else:
             bad = replace(cfg, auto_compact_enabled=True)
         with pytest.raises(ApprovalFailure, match="contract"):

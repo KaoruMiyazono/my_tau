@@ -1,4 +1,4 @@
-"""Passive SDK acceptance: actual Native, no listener/real model/health reads."""
+"""Passive SDK acceptance: actual Native, no listener, tools or real model."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ import pytest
 from tau_agent.messages import AssistantMessage, TextContent, ToolCall
 from tau_agent.provider_events import TextDeltaEvent, ThinkingDeltaEvent
 from tau_ai.fake import FakeProvider
+from tau_personal.alwayson.models import ServiceScope
+from tau_personal.alwayson.store import PlatformStore
+from tau_personal.runtime.diagnostics import SafeFailure
 from tau_personal.runtime.host import HostSettings
-from tau_personal.runtime.passive_web import PassiveWeb, WebRefused
-from tau_personal.runtime.web_environment import WebTools
+from tau_personal.runtime.passive_web import INSTANCE, PassiveWeb, Sender, WebRefused
 from tau_personal.tests.approval_p5_fixture import done
 
 pytestmark = pytest.mark.anyio
@@ -21,24 +23,17 @@ def build(root: Path, provider: FakeProvider) -> PassiveWeb:
     work = root / "workspace"
     work.mkdir(exist_ok=True)
 
-    async def status() -> str:
-        return '{"synthetic_devices":2}'
-
-    async def trend(uid: str, metric: str) -> str:
-        return '{"synthetic_points":[1,2]}'
-
     return PassiveWeb(
-        HostSettings(work, root / "state", "fake", 100000, web_read_tools=True),
+        HostSettings(work, root / "state", "fake", 100000, passive_web=True),
         provider,
         "synthetic-web-owner",
-        WebTools(status, trend),
     )
 
 
 async def collect(
-    runtime: PassiveWeb, key: str, text: str, room: str | None = None, *, allow_health: bool = False
+    runtime: PassiveWeb, key: str, text: str, room: str | None = None
 ) -> list[dict[str, object]]:
-    return [event async for event in runtime.chat(room, key, text, allow_health=allow_health)]
+    return [event async for event in runtime.chat(room, key, text)]
 
 
 async def test_passive_real_native_text_stream_never_thinking_or_coding_tools(
@@ -63,7 +58,7 @@ async def test_passive_real_native_text_stream_never_thinking_or_coding_tools(
         assert events[-1]["text"] == "hello"
         assert any(e.get("type") == "token" and e.get("text") == "hello" for e in events)
         assert "SYNTHETIC_PRIVATE_THINKING" not in repr(events)
-        assert {t.name for t in provider.calls[0][3]} == {"x21_status", "x21_trend"}
+        assert not provider.calls[0][3]
         assert runtime.service.timer_loop is None
         assert runtime.service.alwayson is None
         assert runtime.service.approvals is None
@@ -72,7 +67,7 @@ async def test_passive_real_native_text_stream_never_thinking_or_coding_tools(
         await runtime.aclose()
 
 
-async def test_explicit_read_only_tool_callbacks_are_native_and_no_proactive_tools(
+async def test_legacy_health_tool_call_cannot_execute(
     tmp_path: Path,
 ) -> None:
     provider = FakeProvider(
@@ -84,8 +79,9 @@ async def test_explicit_read_only_tool_callbacks_are_native_and_no_proactive_too
     runtime = build(tmp_path, provider)
     await runtime.start()
     try:
-        events = await collect(runtime, "request-001", "synthetic status", allow_health=True)
-        assert "synthetic_devices" in repr(provider.calls[1][2])
+        events = await collect(runtime, "request-001", "synthetic status")
+        assert "x21_status" in repr(provider.calls[1][2])
+        assert not provider.calls[0][3] and not provider.calls[1][3]
         assert events[-1]["text"] == "synthetic result" and len(provider.calls) == 2
         assert runtime.service.worker is not None and runtime.service.worker.host is not None
         assert not runtime.service.worker.host.settings.alwayson_enabled
@@ -146,10 +142,55 @@ async def test_unknown_room_cannot_select_an_arbitrary_native_id(tmp_path: Path)
         await runtime.aclose()
 
 
-async def test_close_rejects_late_requests_and_revokes_read_tools(tmp_path: Path) -> None:
+async def test_passive_web_refuses_legacy_health_route_without_consuming_its_events(
+    tmp_path: Path,
+) -> None:
+    provider = FakeProvider([])
+    runtime = build(tmp_path, provider)
+    cfg = runtime.settings
+
+    def open_store() -> PlatformStore:
+        return PlatformStore(
+            cfg.data_dir / "telegram.sqlite3",
+            binding=(0, 0, 0, str(cfg.cwd)),
+            scope=ServiceScope(runtime.owner, cfg.cwd),
+            encode_delivery=Sender.encode_delivery,
+        )
+
+    cfg.data_dir.mkdir()
+    store = open_store()
+    try:
+        store.register_instance(
+            INSTANCE, "web", "passive-web-v1", encode_delivery=Sender.encode_delivery
+        )
+        room = "w_" + "1" * 32
+        route = store.conversation(INSTANCE, room, room)
+        event_id = store.insert_event(
+            "web",
+            "old-request",
+            "main",
+            "prompt",
+            {"text": "synthetic old room"},
+            "2026-03-27T00:00:00.000000+00:00",
+            route=route,
+        )
+        assert event_id is not None
+    finally:
+        store.aclose()
+    with pytest.raises(SafeFailure):
+        await runtime.start()
+    assert runtime.closed and not provider.calls
+    store = open_store()
+    try:
+        event = store.get_event(event_id)
+        assert event is not None and event.status == "pending"
+    finally:
+        store.aclose()
+
+
+async def test_close_rejects_late_requests(tmp_path: Path) -> None:
     runtime = build(tmp_path, FakeProvider([]))
     await runtime.start()
     await runtime.aclose()
-    assert not runtime.tools.active
     with pytest.raises(WebRefused):
         await collect(runtime, "request-001", "late")

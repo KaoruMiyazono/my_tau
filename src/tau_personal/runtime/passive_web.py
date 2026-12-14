@@ -1,7 +1,7 @@
 """Authenticated-callers-only passive Web SDK; one existing Service/Worker/platform owner.
 
 No HTTP authentication lives here. The adapter MUST validate its owner before calls.
-Only current requests may call Native; no timer/approval/collector or automatic memory.
+Only current requests may call Native; no tools, timer, approval, or memory.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from tau_personal.alwayson.store import PlatformStore
 from tau_personal.application.cli import process_lock
 from tau_personal.application.service import BoundIngress, Service
 from tau_personal.runtime.host import CodingSessionHost, HostSettings
-from tau_personal.runtime.web_environment import WebTools
 from tau_personal.runtime.worker import Worker
 
 INSTANCE = "web:primary"
@@ -60,7 +59,7 @@ class Source:
             INSTANCE,
             "web",
             Principal("authenticated-web-owner", True, frozenset({"prompt"})),
-            "passive-web-v1",
+            "passive-web-chat-v1",
             "reserved",
             "reserved",
         )
@@ -91,15 +90,11 @@ class Sender:
 
 
 class PassiveWeb:
-    def __init__(
-        self, settings: HostSettings, provider: ModelProvider, owner: str, tools: WebTools
-    ) -> None:
-        if not settings.web_read_tools or settings.alwayson_enabled or settings.memory is not None:
-            raise WebRefused("Passive Web requires an isolated read-only profile")
-        self.settings, self.provider, self.owner, self.tools = settings, provider, owner, tools
+    def __init__(self, settings: HostSettings, provider: ModelProvider, owner: str) -> None:
+        if not settings.passive_web:
+            raise WebRefused("Passive Web requires an explicit conversation-only profile")
+        self.settings, self.provider, self.owner = settings, provider, owner
         self.streams: dict[int, Stream] = {}
-        self.health_events: set[int] = set()
-        self.tools.permitted = self._health_allowed
         self.lock = ExitStack()
         self.closed = False
         self.failed = False
@@ -125,6 +120,10 @@ class PassiveWeb:
             scope=ServiceScope(self.owner, self.settings.cwd),
             encode_delivery=Sender.encode_delivery,
         )
+        # Refuse the old health Web namespace before recovering or dispatching its work.
+        service.store.register_instance(
+            INSTANCE, "web", prepared[0].binding_ref, encode_delivery=Sender.encode_delivery
+        )
         service.store.recover()
 
         async def factory(route: Route, mode: str, native: str | None) -> CodingSessionHost:
@@ -135,7 +134,6 @@ class PassiveWeb:
                 self.provider,
                 session_id=native,
                 fresh=native is None,
-                web_tools=self.tools,
             )
 
         service.worker = Worker(
@@ -182,19 +180,6 @@ class PassiveWeb:
             )
         return self._close_task
 
-    def _health_allowed(self) -> bool:
-        worker = self.service.worker
-        return bool(
-            not self.closed
-            and not self._closing
-            and self.service.accepting
-            and worker is not None
-            and worker.active is not None
-            and not worker.active.done()
-            and not worker.active.cancelling()
-            and worker.active_request_id in self.health_events
-        )
-
     def _delta(self, route: Route, event: int, text: str) -> None:
         stream = self.streams.get(event)
         if stream is not None:
@@ -225,7 +210,7 @@ class PassiveWeb:
         ]
 
     async def chat(
-        self, room: str | None, key: str, message: str, *, allow_health: bool = False
+        self, room: str | None, key: str, message: str
     ) -> AsyncGenerator[dict[str, object], None]:
         if (
             self.closed
@@ -263,14 +248,6 @@ class PassiveWeb:
         if row is None or row[0] is None:
             raise WebRefused("Request admission unconfirmed")
         ident = int(row[0])
-        self.health_events = {
-            event_id
-            for event_id in self.health_events
-            if (event := self.store.get_event(event_id)) is not None
-            and event.status in {"pending", "claimed"}
-        }
-        if receipt.status == "accepted" and allow_health is True:
-            self.health_events.add(ident)
         if ident in self.streams:
             raise WebRefused("Request already has an active stream")
         stream = Stream(room)
@@ -350,8 +327,6 @@ class PassiveWeb:
             await self.service.aclose()
         finally:
             self.closed = True
-            self.tools.active = False
-            self.health_events.clear()
             self.lock.close()
 
     async def aclose(self) -> None:

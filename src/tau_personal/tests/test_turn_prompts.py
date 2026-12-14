@@ -2,10 +2,8 @@ from dataclasses import replace
 
 import pytest
 
-from tau_personal.channels.telegram.alwayson_store import EventRow
+from tau_personal.channels.telegram.alwayson_store import EventRow, Repeat, SessionMode
 from tau_personal.runtime.turn_prompts import (
-    BRIEF_PROMPT,
-    PATROL_PROMPT,
     REPEATS_HINT,
     TIMER_PROMPT,
     is_silent,
@@ -21,7 +19,12 @@ def prompt_event(ident=1, text="synthetic", kind="prompt"):
     )
 
 
-def timer_event(ident=1, note="synthetic reminder", mode="isolated", repeat=""):
+def timer_event(
+    ident: int = 1,
+    note: str = "synthetic reminder",
+    mode: SessionMode = "isolated",
+    repeat: Repeat = "",
+) -> EventRow:
     return EventRow(
         ident,
         T1,
@@ -58,27 +61,24 @@ def test_plain_messages_are_joined_verbatim_without_system_template():
     ).startswith("/skill:")
 
 
-@pytest.mark.parametrize(
-    "note,template",
-    [
-        ("synthetic reminder", TIMER_PROMPT),
-        ("DAILY BRIEF synthetic", BRIEF_PROMPT),
-        ("每日简报 synthetic", BRIEF_PROMPT),
-        ("wAtCh PaTrOl synthetic", PATROL_PROMPT),
-        ("腕表巡检 synthetic", PATROL_PROMPT),
-    ],
-)
-def test_dynamic_timer_templates_and_repeat_hint_are_not_copied_into_note(note, template):
+@pytest.mark.parametrize("note", ["synthetic reminder", "汇总项目进展"])
+def test_dynamic_timer_templates_and_repeat_hint_are_not_copied_into_note(note):
     event = timer_event(note=note, repeat="daily")
     rendered = render_turn_input([event], now=instant(T2))
-    assert rendered.startswith(template) and rendered.endswith(REPEATS_HINT)
+    assert rendered.startswith(TIMER_PROMPT) and rendered.endswith(REPEATS_HINT)
     assert event.payload["note"] == note and event.payload["repeat"] == "daily"
     assert T0 in rendered and T1 in rendered and T2 in rendered
     assert "2026-03-27" in rendered and "2026-03-26" in rendered
 
 
+@pytest.mark.parametrize("note", ["DAILY BRIEF", "每日简报 项目", "wAtCh PaTrOl", "腕表巡检"])
+def test_legacy_health_timer_never_renders_a_model_turn(note: str) -> None:
+    with pytest.raises(ValueError, match="Retired health timer"):
+        render_turn_input([timer_event(note=note)])
+
+
 def test_current_local_day_is_not_the_stale_scheduled_day():
-    event = timer_event(note="Daily brief")
+    event = timer_event(note="项目进展")
     rendered = render_turn_input([event], now=instant("2026-03-28T20:00:00+00:00"))
     assert '"today": "2026-03-29"' in rendered
     assert '"yesterday": "2026-03-28"' in rendered

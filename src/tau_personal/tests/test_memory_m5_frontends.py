@@ -151,7 +151,7 @@ async def test_native_rule_candidate_owner_telegram_confirmation_and_static_relo
 async def test_explicit_synthetic_health_storage_is_not_automatic_model_recall(
     tmp_path,
 ):
-    base = memory_settings(tmp_path, watch_data_root=tmp_path / "watch")
+    base = memory_settings(tmp_path)
     cfg = replace(base, memory=replace(base.memory, auto_recall=True))
     main, gate = FakeProvider([[done()]]), FakeProvider([])
     host = await CodingSessionHost.open(cfg, main, gate=GateClient(gate, cfg.model), fresh=True)
@@ -169,8 +169,10 @@ async def test_explicit_synthetic_health_storage_is_not_automatic_model_recall(
     try:
         tools = {tool.name: tool for tool in host.session.tools}
         assert set(tools) == {
-            "watch_status",
-            "health_summary",
+            "read",
+            "write",
+            "edit",
+            "bash",
             "memory_save",
             "memory_manage",
             "memory_add_rule",

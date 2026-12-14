@@ -1,8 +1,12 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tau_personal.alwayson.models import TimerRow
+from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime.timers import (
     TimerLoop,
     fire_timer,
@@ -15,21 +19,43 @@ from tau_personal.runtime.timezones import parse_zone, zone_of
 from tau_personal.tests.test_channel import store
 
 
-def instant(value):
+def instant(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(UTC)
 
 
-def add_timer(state, due="2026-03-20T08:00:00+00:00", **options):
-    due = instant(due)
+def add_timer(
+    state: ChannelStore,
+    due: str = "2026-03-20T08:00:00+00:00",
+    *,
+    note: str = "synthetic reminder",
+    **options: Any,
+) -> TimerRow:
+    timestamp = instant(due)
     count = state.db.execute("SELECT COUNT(*) FROM timers").fetchone()[0]
     ident = state.insert_timer(
-        created_at=iso_utc(due - timedelta(days=1)),
-        due_at=iso_utc(due),
-        note="synthetic reminder",
+        created_at=iso_utc(timestamp - timedelta(days=1)),
+        due_at=iso_utc(timestamp),
+        note=note,
         idempotency_key=f"synthetic:{count}",
         **options,
     )
-    return state.get_timer(ident)
+    assert ident is not None
+    timer = state.get_timer(ident)
+    assert timer is not None
+    return timer
+
+
+@pytest.mark.parametrize("note", ["腕表巡检 状态", "daily brief", "每日简报", "Watch patrol"])
+def test_due_legacy_health_timer_is_cancelled_not_dispatched(tmp_path: Path, note: str) -> None:
+    state = ChannelStore(tmp_path / "channel.sqlite3", binding=(123, 7, 7, "synthetic-workspace"))
+    try:
+        timer = add_timer(state, note=note)
+        assert not fire_timer(state, timer, instant("2026-03-20T08:00:00+00:00"))
+        saved = state.get_timer(timer.id)
+        assert saved is not None and saved.status == "cancelled" and saved.note == note
+        assert state.event_backlog() == 0 and state.next_timer_due() is None
+    finally:
+        state.aclose()
 
 
 def test_timezone_priority_and_lazy_discovery(tmp_path):
@@ -167,6 +193,7 @@ def test_interval_week_offline_arithmetic_catchup_and_strict_window(tmp_path, mi
         timer = add_timer(state, repeat="interval", interval_minutes=minutes)
         now = instant(now)
         occurrence = latest_occurrence(timer, now)
+        assert occurrence is not None
         assert fire_timer(state, timer, now) == bool(count)
         assert state.get_timer(timer.id).session_mode == "isolated"
         assert instant(state.get_timer(timer.id).due_at) == occurrence + timedelta(minutes=minutes)

@@ -78,8 +78,8 @@ async def test_source_rejects_untrusted_protocol_fields_before_ingress(
     ("text", "operation", "normalized"),
     [
         ("plain", "prompt", "plain"),
-        ("/watch@Test_Bot", "watch", ""),
-        ("/health 2026-03-27 u1", "health", "2026-03-27 u1"),
+        ("/watch@Test_Bot", "unsupported", ""),
+        ("/health 2026-03-27 u1", "unsupported", ""),
         ("/waiting", "waiting", ""),
         ("/waiting cancel t1", "waiting", "cancel t1"),
         ("/memory stats", "memory", "stats"),

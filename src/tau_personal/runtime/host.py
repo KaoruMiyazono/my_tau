@@ -37,7 +37,6 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     model_diagnostic,
 )
-from tau_personal.runtime.health_prompt import load_health_prompt
 from tau_personal.runtime.memory_consolidation import ConsolidationClient, ConsolidationOwner
 from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_recall import user_turn
@@ -45,8 +44,6 @@ from tau_personal.runtime.memory_runtime import MemoryBinding, MemoryRuntime, me
 from tau_personal.runtime.progress import Progress, native_progress
 from tau_personal.runtime.session_preview import PREVIEW_PREFIX, local_preview_title
 from tau_personal.runtime.timezones import parse_zone
-from tau_personal.runtime.watch_environment import watch_environment
-from tau_personal.runtime.web_environment import WebTools, web_environment
 
 Operation = Literal["prompt", "compact", "new", "resume"]
 
@@ -64,20 +61,10 @@ class HostSettings:
     extension_paths: tuple[Path, ...] = ()
     project_extensions_enabled: bool = False
     auto_compact_enabled: bool = False
-    watch_data_root: Path | None = None
-    system_prompt_file: Path | None = None
     alwayson_enabled: bool = False
     alwayson_timezone: str | None = None
     memory: MemoryConfig | None = None
-    web_read_tools: bool = False
-
-    @property
-    def health_mode(self) -> bool:
-        return (
-            self.web_read_tools
-            or self.watch_data_root is not None
-            or self.system_prompt_file is not None
-        )
+    passive_web: bool = False
 
     @property
     def tau_paths(self) -> TauPaths:
@@ -85,8 +72,8 @@ class HostSettings:
 
     def __post_init__(self) -> None:
         if (
-            type(self.web_read_tools) is not bool
-            or self.web_read_tools
+            type(self.passive_web) is not bool
+            or self.passive_web
             and (
                 self.alwayson_enabled
                 or self.skills_enabled
@@ -94,7 +81,6 @@ class HostSettings:
                 or self.auto_compact_enabled
                 or self.trust_project
                 or self.memory is not None
-                and (self.memory.auto_recall or self.memory.consolidation_enabled)
             )
         ):
             raise ValueError("Invalid passive Web profile")
@@ -110,20 +96,12 @@ class HostSettings:
             or not 0 < self.max_output_tokens < self.context_window_tokens
         ):
             raise ValueError("Invalid explicit model budget")
-        if self.watch_data_root is not None:
-            source, state = self.watch_data_root.resolve(), self.data_dir.resolve()
-            if state.is_relative_to(source) or source.is_relative_to(state):
-                raise ValueError("Agent state and watch data must be disjoint")
         if self.memory is not None:
             if not self.memory.enabled or self.memory.scope.workspace != self.cwd.resolve():
                 raise ValueError("Invalid memory scope or switch")
             root = self.memory.root
             if root.is_relative_to(self.cwd.resolve()) or self.cwd.resolve().is_relative_to(root):
                 raise ValueError("Memory must be outside workspace")
-            if self.watch_data_root is not None:
-                watch = self.watch_data_root.resolve()
-                if root.is_relative_to(watch) or watch.is_relative_to(root):
-                    raise ValueError("Memory and watch data must be disjoint")
         if self.extension_paths and not self.extensions_enabled:
             raise ValueError("Explicit extensions require opt-in")
         if self.project_extensions_enabled and not (self.extensions_enabled and self.trust_project):
@@ -153,19 +131,11 @@ class CodingSessionHost:
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
         approvals: ApprovalRuntime | None = None,
-        web_tools: WebTools | None = None,
     ) -> None:
         if settings.alwayson_enabled and (alwayson is None or not alwayson.active):
             raise SafeFailure(Diagnostic(Stage.SESSION, Reason.CONDITION))
         self.alwayson = alwayson if settings.alwayson_enabled else None
         self.approvals = approvals
-        if (
-            settings.web_read_tools != (web_tools is not None)
-            or web_tools is not None
-            and not web_tools.active
-        ):
-            raise SafeFailure(Diagnostic(Stage.SESSION, Reason.RESOURCE))
-        self.web_tools = web_tools
         if approvals is not None:
             approvals.validate_settings(settings)
             if self.alwayson is None or self.alwayson.store is not approvals.store:
@@ -217,7 +187,6 @@ class CodingSessionHost:
         consolidator: ConsolidationClient | None = None,
         allow_consolidation: bool = False,
         approvals: ApprovalRuntime | None = None,
-        web_tools: WebTools | None = None,
     ) -> CodingSessionHost:
         if fresh and session_id is not None:
             raise ValueError("Fresh session cannot select an existing identifier")
@@ -230,7 +199,6 @@ class CodingSessionHost:
             consolidator=consolidator,
             allow_consolidation=allow_consolidation,
             approvals=approvals,
-            web_tools=web_tools,
         )
         try:
             if host.memory is not None:
@@ -244,10 +212,11 @@ class CodingSessionHost:
 
     async def _prepare(self, *, fresh: bool, session_id: str | None = None) -> CodingSession:
         settings = self.settings
-        prompt_file = settings.system_prompt_file
-        if prompt_file is None and settings.web_read_tools:
-            prompt_file = Path(__file__).parents[1] / "prompts" / "web_agent.md"
-        custom_prompt = load_health_prompt(prompt_file, watch_root=settings.watch_data_root)
+        custom_prompt = (
+            (Path(__file__).parents[1] / "prompts" / "web_agent.md").read_text(encoding="utf-8")
+            if settings.passive_web
+            else None
+        )
         archived = False
         if session_id is not None:
             record = self.manager.get_session(session_id, cwd=settings.cwd)
@@ -292,12 +261,7 @@ class CodingSessionHost:
             context_windows={settings.model: settings.context_window_tokens},
             max_retries=0,
         )
-        health_extension = (
-            Path(__file__).parents[1]
-            / "extensions"
-            / ("web_tools.py" if settings.web_read_tools else "watch_tools.py")
-        )
-        managed = [health_extension] if settings.health_mode else []
+        managed: list[Path] = []
         if settings.alwayson_enabled:
             managed.append(Path(__file__).parents[1] / "extensions" / "alwayson_tools.py")
         if settings.memory is not None:
@@ -305,11 +269,7 @@ class CodingSessionHost:
         if self.approvals is not None:
             managed.append(Path(__file__).parents[1] / "extensions" / "approvals_tools.py")
         extra_paths = tuple(dict.fromkeys((*managed, *settings.extension_paths)))
-        allowed = (
-            {"x21_status", "x21_trend"}
-            if settings.web_read_tools
-            else {"watch_status", "health_summary"}
-        )
+        allowed: set[str] = set()
         if settings.alwayson_enabled:
             allowed.update({"schedule_task", "list_waiting", "cancel_waiting"})
         if settings.memory is not None:
@@ -351,8 +311,8 @@ class CodingSessionHost:
             allowed_tool_names=(
                 frozenset(allowed | self.approvals.registry.names)
                 if self.approvals is not None
-                else frozenset(allowed)
-                if settings.health_mode
+                else frozenset()
+                if settings.passive_web
                 else None
             ),
             project_extensions_enabled=settings.project_extensions_enabled,
@@ -423,11 +383,7 @@ class CodingSessionHost:
             binding_environment(self.alwayson),
             memory_environment(memory_binding),
             approval_environment(self.approvals),
-            web_environment(self.web_tools),
         ):
-            if self.settings.health_mode:
-                async with watch_environment(self.settings.watch_data_root):
-                    return await prepare_coding_session(config)
             return await prepare_coding_session(config)
 
     async def _refresh_preview(self, session: CodingSession) -> None:

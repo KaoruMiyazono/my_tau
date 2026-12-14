@@ -1,4 +1,4 @@
-# Telegram + Tau CodingSession：编码 / 腕表采集与分析
+# Telegram Personal Agent + Tau CodingSession
 
 本分支 `personal-coding-session` 从最初 fork `3931dc8` 开始；旧 Harness 方案完整保存在个人 `origin/bot` 的 `fe107e2`。这里不是将旧实现改名后复制回来。
 
@@ -11,7 +11,7 @@ Telegram HTTP / authorization / durable requests + delivery
   │     → tools / sessions / context / compaction / extensions
   ├─ opt-in TimerLoop → same durable events (never another Agent)
   └─ local query queue (1 active + 8 pending)
-      → watch_status / health_summary / waiting (no LLM; waiting cancel changes platform state)
+      → waiting / memory (explicit consolidation may call an auxiliary model)
 ```
 
 所有新增实现、测试、示例和逐步 devnote 都在 `src/tau_personal/`。不改 `tau_ai`、`tau_agent`、`tau_coding`、根 tests、pyproject 或上游文档。用户目录、真实配置/凭证、旧 session 不属于代码迁移。
@@ -20,9 +20,9 @@ Telegram HTTP / authorization / durable requests + delivery
 
 `runtime.passive_web.PassiveWeb` 复用同一 Service / PlatformStore / 单 Worker 与 Native
 CodingSession；显式 `passive=True` 拒绝 TimerLoop、审批、排程工具和已排队的主动任务。
-`HostSettings(web_read_tools=True)` 只装配 `x21_status` / `x21_trend`，不装配通用
-bash/read/write/edit、外部扩展、skills 或自动 compaction。没有后台巡检、推送或自动记忆。
-这是 source-only SDK；普通 wheel / 原 Telegram TOML 不会自动启用 Web。
+使用 `HostSettings(passive_web=True)` 和 `PassiveWeb(settings, provider, owner)`。
+此入口只做对话，不提供工具、Skills、外部扩展、记忆或主动任务。没有现成 Web UI 或 HTTP 服务；
+普通 wheel / Telegram TOML 不会自动启用 Web。之前的健康 Web 状态目录不会被自动接管，须使用新的独立目录。
 
 HTTP 适配器必须先验证独立 owner 凭据；SDK 本身不是 HTTP 鉴权。
 每个用户新请求须有唯一 key；重复 key 不重建模型请求，Native 独占对话历史。
@@ -30,10 +30,7 @@ SSE 可转发 public `TextDeltaEvent`，不转发 thinking / 工具参数与结�
 浏览器断开不取消已受理的执行，不自动重连/重发；固定路由取消仍等待 Native drain。
 平台不会把浏览器收到内容视为已确认，允许用户显式读取已保存结果，不是 exactly-once。
 
-新的健康查询默认关闭，须对该已受理请求显式 `allow_health=True`；模型文本不能授权，
-重复提交不能升级授权，重启不恢复查询许可。**已有 Native 历史中的数据仍会随继续请求发送**；
-需要隔离时新建会话。只读回调仍有宿主权限，不是 OS 沙箱 / DLP / 医疗或生产验收。
-服务关闭在 Native/读取收尾后撤销回调；不拥有采集器。详见 devnote 048。
+旧 `WebTools` 和 `chat(..., allow_health=...)` 已移除；纯对话 SDK 保留按房间恢复、去重、流式输出和取消。
 
 ## 目录
 
@@ -41,13 +38,13 @@ SSE 可转发 public `TextDeltaEvent`，不转发 thinking / 工具参数与结�
 src/tau_personal/
   __init__.py / __main__.py  # SDK 导出与稳定模块入口
   application/              # CLI、显式配置、统一 async Service/Dispatcher、启动资源
-  runtime/                  # native host、单 owner Worker、采集子进程/服务监督
+  runtime/                  # native host、单 owner Worker、平台运行时
   alwayson/                 # 中立平台 owner、V3 迁移/路由、审批存储基础与小型 Protocol
   channels/telegram/        # Source 鉴权/解析/poll、Sender、HTTP/分段、兼容 façade
   memory/                   # 通道无关 SQLite 记忆服务（分片接入中）
   examples/                 # 公开配置示例
-  extensions/               # 原生 ExtensionAPI 装配的只读腕表领域工具
-  prompts/                  # 显式配置加载的中文健康人格 Markdown
+  extensions/               # 原生 ExtensionAPI 装配的 Personal Agent 工具
+  prompts/                  # 宿主对话提示词
   resources/skills/         # 标准原生 SKILL.md
   tests/                    # 全部新增离线测试
   dev-notes/                # 每个切片的计划、决策与验证
@@ -80,7 +77,7 @@ root = "~/.tau-personal-shared-memory"
 owner = "my-logical-owner"
 ```
 
-workspace 取 runtime.cwd；共享根须在工作区/腕表数据根之外。配置检查只校验字段和路径元数据，不开记忆库。启用后应用通过线程打开服务，Agent Host 借用同一 MemoryRuntime；独立 SDK Host 可由 HostSettings.memory 提供 MemoryConfig，自行管理服务关闭。健康白名单增加 memory_save / memory_manage / memory_add_rule，仍无编码工具。
+workspace 取 runtime.cwd；共享根须在工作区之外。配置检查只校验字段和路径元数据，不开记忆库。启用后应用通过线程打开服务，Agent Host 借用同一 MemoryRuntime；独立 SDK Host 可由 HostSettings.memory 提供 MemoryConfig，自行管理服务关闭。
 
 原生 Extension 通过显式 MemoryBinding 装配，setup/命令保持同步、SQLite 全部异步 offload；不猜 owner、不读全局 env/凭证。不提供“直接 tau -e 后自动读取 ~/.tau/memory”的隐式启动行为；没有绑定会拒绝加载。原生 TUI 的独立启动/重载桥接尚未提供，SDK 需先验证目标 cwd，再在 memory_environment 下准备会话，并拥有 MemoryRuntime 生命周期。这不是已经发布的独立 TUI 插件包或 Web 服务。
 
@@ -224,7 +221,7 @@ alwayson_enabled = true
 alwayson_timezone = "Asia/Shanghai"
 ```
 
-按原有源码 CLI、宿主工具/采集许可和进程锁启动；不要重复开启相同 Bot。可明确要求 Agent 建立提醒、每日简报或每 15 分钟的腕表巡检，以工具返回的 `t<id>`、下次时刻和规则时区为准；不因开启开关自动生成任务。工具的逐任务授权/首次健康外发提示是模型指导，不是硬确认门控。
+按源码 CLI、宿主工具许可和进程锁启动，不要重复开启相同 Bot。可明确要求建立提醒或项目巡检，以工具返回的 `t<id>`、下次时刻和规则时区为准。开关不自动生成任务，工具的逐任务授权提示是模型指导，不是硬确认门控。
 
 `/waiting`、`/waiting cancel t3`、`/waiting cancel m12`（支持自己的 Bot suffix）均不调用模型、不进入原生对话，仍经 Telegram/本地投递记录；取消在独立本地队列处理，不保证抢在已经开始的发送前完成。timer 成功 SILENT 仍可能有模型费用和原生历史，不是零留存。关闭主动模式只停止新的定时消费，不删除任务或原生历史；已有 outbox 仍按原规则投递，可取消整组尚未尝试的消息。重新开启会恢复已知未执行的 pending 事件，并按迟到规则处理任务，不重跑运行未知的事件。
 
@@ -254,25 +251,15 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --allow-host-tools
 ```
 
-检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills；若显式配置健康 prompt，会只读校验该 Markdown，不读取采集数据。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除；旧 Bot 同时轮询同一 Token 会冲突。已运行的旧进程不会因切分支自动成为新 Bot，需用户自行停旧再启新。
+检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除。已运行的旧进程不会因切分支自动变化，不要同时轮询同一 Token。
 
-`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/watch`、`/health`、`/waiting` 使用独立本地队列，也不调用模型（waiting cancel 会修改平台状态）；`/cancel` 绕过 FIFO 只取消当前 Agent 操作，不取消直查/不停采集；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/waiting` 和 `/memory` 使用独立本地队列；`/cancel` 绕过 FIFO，只取消当前 Agent 操作；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
-## 无模型直接查询
+## 本地命令
 
-| 指令 | 功能 |
-| --- | --- |
-| `/waiting` / `/waiting cancel t3`（或 m12） | 本地列出/取消平台待办，不读待发消息正文、不调用模型 |
-| `/watch` | 直接读取采集进程心跳/设备状态，区别于 Agent 自身的 `/status` |
-| `/health YYYY-MM-DD [用户编号]` | 直接读取指定用户/本地日期的健康摘要；单用户可省编号，多用户返回编号供继续选择 |
+`/waiting` 和 `/waiting cancel t3`（或 `m12`）列出或取消待办，不读待发正文、不经模型。`/memory` 的常规命令也只做本地操作；单独授权的 `consolidate` 是例外。支持自己的 Bot suffix，例如 `/waiting@your_bot`。
 
-自己的 Bot suffix 同样支持，如 `/watch@your_bot`。用户编号保留前导零，日期必须真实且严格 YYYY-MM-DD，不接受路径/额外参数；坏参数、未配置数据根/无数据/多用户都直接中文返回，**不回落为 Agent 请求**。
-
-授权仍要求本 Bot 的 owner、私聊、非机器人和启动时间过滤。复用同一请求去重/SQLite outbox/纯文本分段投递，但不创建 CodingSession、不改变当前会话/原生用量、不把指令或结果写入 Agent 历史。底层就是两个扩展工具共用的查询函数，不重写一套统计。即使 Agent 正在等待模型，直查仍可处理。
-
-直查独立 1 active + 8 pending，另有共享发送积压阈值；不是任意并发或磁盘存储上限保证。复用 Worker 的超时/故障监督，查询线程无法强杀，超时/关机先等已开始的读取结束，不积累未回收读取后再开下一次。`/cancel` 仍只作用于 Agent 当前任务；查询/排队与后台采集不被它取消。`/status` 同时展示两个队列。重启不恢复执行队列、不自动重查；结果的投递失败/未知不导致重新读文件或调用模型，显式 429 的原有投递重试规则不变。
-
-**无模型只指本条直接命令；结果仍通过 Telegram，并保存在渠道投递记录中，不等于不外传或不留记录。**后续自然语言“解释刚才那个”不会自动看到直查结果，须说明日期/用户编号或提供必要内容，不能默默把直查数据补进 LLM 上下文。Bot 启动仍需现有完整配置，但处理这些命令不验证/请求模型服务。本轮不改真实配置或重启服务。
+本地队列独立于 Agent（1 active + 8 pending），仍要求 owner 私聊并走同一去重和 outbox。命令及结果不进入原生对话；结果仍经 Telegram 并保留在渠道记录。`/cancel` 不取消本地操作，投递未知不重做操作。
 
 默认不加载本机 ~/.tau/.agents 或项目资源。需要 Skills/Extensions 时显式修改新配置 `[resources]`，使用 Tau 的机制；Project Extensions 同时要求 trust_project 和 extensions_enabled/project_extensions_enabled。headless NullUiBridge 不支持选择/确认/TUI 组件，也不会自动把任意扩展通知转发到 Telegram。尚不开放 `/reload`、`/model`、`/local` 等扩展/交互命令。
 
@@ -305,78 +292,20 @@ project_extensions_enabled = false
 这**不**读取 MCP JSON、不验证服务。实际启动沿用上面的模块入口和显式许可，同样加 `PYTHONPATH=src:.` 和 `--extra mcp`。
 Telegram 不转发 `/mcp`、`/mcp-auth` 或任意扩展命令。可用普通消息要求调用配置的工具；模型可用 `mcp({})` 查看已配置名称，
 再用精确 `server` / `tool` / `args` 调用。此模式不读取服务器 Prompts/Resources、不发布工作区 Roots，
-交互式 Elicitation 拒绝；腕表、被动 Web 和审批 profile 的既有权限不变。
+交互式 Elicitation 拒绝；被动 Web 和受管审批 Profile 不因此获得 MCP 权限。
 
 只配可信服务：参数会外发到 MCP，工具结果可能进入模型、原生会话和 Telegram；较长文本的完整结果可能写入临时文件。
 本地 stdio 服务仍有宿主进程权限，不是沙箱；只传其显式环境以及 SDK 的基础环境，而非整个 Bot 环境。
 仅用合成服务、Mock Telegram 和 Fake Provider 离线验收；未启用真实配置、远程 MCP 或付费模型。
 
-## 可选腕表健康模式
+## 旧腕表功能已移除
 
-新私有配置的 `[runtime]` 可显式添加 `watch_data_root` 和 `system_prompt_file`（相对配置文件解析）。任一字段存在即启用健康模式，LLM 工具 allow-list 默认只允许 `watch_status` / `health_summary`；显式开启 always-on 后再增加三个平台定时/待办工具，仍不提供 read/write/edit/bash。未配置时原 coding 模式不变。**应用不再限于分析：还可显式启用后台实时采集服务**，由已有采集器持续接收/存储数据，不依赖 LLM 循环或当前是否有聊天请求。未启用采集服务时仍可只读查询已有外部数据。
+`/watch` 和 `/health` 返回停用提示，不进入模型。包含 `[collector]`（即使关闭）、
+`runtime.watch_data_root` 或 `runtime.system_prompt_file` 的旧配置会被拒绝；请用当前样例新建配置和独立状态目录，不要删字段后直接复用旧健康会话。
 
-`watch_status` 经原生 ExtensionAPI 注册，以 `asyncio.to_thread` 只读查询状态 JSON，不读取采集器配置/数据库、不 import 采集器、不探测 PID、不启停进程。心跳可能过期、缺失或来自未来，状态记录不是存活证明。工具仅展示固定状态、消息数和更新时间，不回显原始错误正文。
-
-数据源与 `data_dir` 必须互不包含；建议使用独立健康工作区与全新 Agent 状态目录，不混入既有编码会话。扩展 setup 捕获加载当时的数据根，短期环境桥恢复原值、同事件循环串行；不支持跨线程并发装配。工具白名单/项目 trust 不是 OS 沙箱；显式受信的其他扩展仍有宿主权限。不自动改真实配置或重启服务。
-
-`health_summary(date="YYYY-MM-DD", user_id=可选)` 只扫描该用户/本地日期的 00–23 小时 CSV；单用户自动选择，多用户先列编号追问。BOM、无效标记、非有限数值和追加残缺行均有处理，跳过损坏记录会明示。心率/血氧是有效样本统计；步数/卡路里按累计读数处理，显示按接收时间选取的最新有效读数与时间，不逐条求和、不用最大值替代最新值。只有至少两个有效时刻、未观察到回退/冲突时才给首末观测读数差（假定计数连续），不是完整小时或真实日总量；单点/回退/冲突/混合有无时区时明确不给增量。采样缺口仍可能隐藏重置，未核实的累计周期不推测，单位标为原始上报单位。其他指标的 0 等设备占位值可能影响统计，不自动猜测缺测含义。
-
-每次扫描最多读取 64 MiB / 200000 条记录，超过则拒绝给出全日汇总，不伪装成完整统计；正常读取也不是跨小时文件的冻结一致性快照。摘要不包含 MAC、verification、topic 或原始行。经 Agent 工具查询的健康摘要会进入模型上下文，远程模型和 Telegram 可能收到，原生会话/日志也可能保留摘要；直接 /watch、/health 不调用模型/不进入原生会话，但 Telegram 和渠道记录仍会保存结果，不能承诺“健康数据不外传”。
-
-人格文件是 `prompts/health_agent.md`。host 只读加载显式 Markdown 正文，传给真实公共 `CodingSessionConfig.custom_system_prompt`（不是不存在的路径参数）；custom 替换默认编码主段，原生日期/cwd/显式项目上下文仍可能追加。文件须为非空 UTF-8 Markdown、至多 64 KiB，且不能位于采集数据根内；错误只显示安全字段诊断。重启/新建或切换不同会话时重新读取，当前会话不热更新。
-
-用户自行调整**新配置**的 `[runtime]`，这里不改真实文件、不建真实工作区、不自动重启：
-
-```toml
-[runtime]
-cwd = "/path/to/existing-health-workspace"
-data_dir = "~/.tau-personal-health"
-# 此目录须直接含 users/、state/，不是凭猜测指定采集器项目根。
-watch_data_root = "/path/to/watch-output"
-# 下面相对路径仅适用于私有配置在仓库根的情况，否则填文件的实际绝对路径。
-system_prompt_file = "src/tau_personal/prompts/health_agent.md"
-```
-
-保留其余 Telegram/model 必填字段，不复制旧配置整份覆盖；扩展目录开关不必为此打开。仍用原模块入口与 `--allow-host-tools`，不要同时运行同 Token 的两个 poller。健康工作区 AGENTS.md 建议草稿仅在 [C devnote](dev-notes/016-health-persona-prompt.md)，未安装，显式 trust_project 仍由用户决定。
-
-人格指引首次健康查询先说明摘要处理边界、询问是否继续；获理解同意后“今天状态”先 watch_status、读结果再 health_summary，不猜多用户身份、不诊断/用药、紧急症状优先就医。该知情提示是模型指引，**不是通道层硬拦截或经真实模型验证的隐私同意机制**；已发送的用户消息本来就可能进入模型。离线 FakeProvider 只验证装配与可执行链路，不证明真实模型遵循程度或医疗质量。
-
-## 后台实时采集（显式 opt-in，POSIX）
-
-复用用户可信的现有采集器 `app.py check/run --config`，不 import、不改写 MQTT/存储协议、不走 shell。现有 CLI **没有输出目录覆盖参数**；必须自行准备专用采集配置，确保其 `output_directory` 与 `runtime.watch_data_root` 为同一 canonical 根。仅改 personal 数据根或创建空目录，不能接通真实采集。
-
-在保留 Telegram/model/runtime/resources 的前提下，添加：
-
-```toml
-[collector]
-enabled = true
-entrypoint = "/path/to/trusted-collector/app.py"
-config_file = "/path/to/operator-prepared/health-settings.json"
-```
-
-专用采集 JSON 保留既有 schema；其 account_file、devices_file、participants_file 等相对路径基于**该 JSON 所在目录**，不要盲目挪动配置导致相对路径失效。不在这里复制账号或名单；子进程获授权执行后自行读取。设备/参与者和 MQTT 账号须有合法授权，当前所有 raw_enabled 必须 false，仅接收厂商健康上报，不开启 IMU/PPG。既有采集器当前仅支持非 TLS MQTT，须评估并使用受控、获授权网络，不承诺链路加密或医疗级可靠性。
-
-```bash
-# 普通结构检查：不调用外部 CLI，不读其配置/账号/名单，不联网，不建状态目录。
-PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml --check-config
-
-# 真正启动：两个许可都需要。停旧 Bot/其他采集实例后，再由用户明确操作。
-PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml \
-  --allow-host-tools --allow-collection
-```
-
-`enabled=true` 却缺 --allow-collection、或给了许可却没有启用配置，均在建状态/客户机/子进程前拒绝；不会静默当成只读助手。SDK serve 也要求显式 allow_collection=True 并核对查询根一致。外部本地 check 只在明确获准启动采集时执行：16 KiB 输出/15 秒读取退出预算，核对配置有效、设备数、raw_enabled=0 和输出根；原始输出与错误不进入 Telegram/模型。预检与 run 非原子事务，入口、账号、配置与名单必须保持稳定、停机编辑。
-
-后台子进程使用项目 Python `-B`，不在外部源码目录生成缓存；不更改外部配置，不输出凭证/私有路径。run 的 stdout/stderr 被丢弃；采集器自己的日志/manifest/原始 SQLite 存储仍由其写在数据根，**查询工具仍只读且不访问这些数据库/凭证**。可信入口仍拥有宿主权限，并非沙箱。
-
-生命周期规则：
-
-- 采集与 Telegram 是同级受监督任务；LLM 空闲时采集持续，/cancel 只取消分析。无新增 Telegram 启停命令，也不给 LLM 任意进程权限。
-- 采集开始可能早于 Telegram 初始化完成；Telegram 启动失败/应用故障会收回自有子进程。采集器意外退出也终止应用，未自动重启/重放；MQTT 内部重连仍由既有采集器处理。
-- Ctrl+C / CLI SIGTERM 会对**本应用持有句柄的子进程**发 SIGINT，并发清理前端；不按磁盘 PID 或全局 stop 去停别人。普通退出等待 90 秒后如仍未确认，固定提示后继续等、不强杀、不释放应用锁启动替代进程。恶意/卡死子进程可能延长关机，强杀父进程/断电不在优雅清理保证内。
-- 输出根锁不等于跨主机/不同输出根的设备全局唯一采集锁；不要同时用另一主机采同一批设备。不要把“子进程尚在运行”当作 broker 认证或样本到达成功；实际看 watch_status、消息数和 CSV 时间。
-
-后台采集许可与摘要外发许可不同：采集会在本地持久存储；模型查询仍可能把聚合健康内容发给模型服务/Telegram 并留本地会话记录。人格说明这一区别，不再笼统说 Agent 不采集，也不虚构当前采集状态。R1–R3 开发验收只使用假采集器，开发阶段未启真实服务；后续按用户单独授权完成真实配置/启动和有限 live 收数检查，见 [真实启动记录](dev-notes/022-authorized-live-collection-startup.md)。记录是当时快照，不代表当前永远在线、长期稳定或医疗/隐私认证。
+旧版以 `daily brief`、`每日简报`、`watch patrol`、`腕表巡检` 开头的任务使用健康模板。
+这些已排队事件不执行，旧定时任务到期时标记取消，不删除定时记录。新通用任务请明确写任务内容，例如「汇总项目进展」，不使用旧前缀。
+历史开发记录保留；分支切换不停止外部进程，也不会清空旧设备数据、会话和已生成的渠道投递记录。
 
 ## 开发工作流 Skill
 
@@ -419,22 +348,6 @@ S12 的编号/恢复实现与故障验证见 [记录](dev-notes/012-short-sessio
 用 `/resume 2` 即可排队恢复 #2。预览取自已加载原生状态的活动分支中首个具体需求；Skill 请求只取附加任务，不抄整份 Skill。它不是完整会话语义总结，也不证明任务完成；不会增加命名/摘要模型调用。
 
 复用 public native path_to_entry 与 set_session_name，把预览存原生标题元数据；已显式命名的标题保留。新/继续使用的会话自动补；旧的空白概览在恢复后补，不在列表时批量读 transcript。标题更新失败是辅助元数据警告，不将已完成业务重跑。常见凭证、URL/绝对路径、长标识和控制字符做隐藏/限长，但这不是全局 DLP。
-
-## 直接查询指令验证
-
-离线验证与取消/投递/隐私边界见 [记录](dev-notes/026-direct-watch-health-commands.md)。该功能不新增模型工具权限、不改采集生命周期，服务保持关闭，待用户另行要求启动。
-
-## 累计读数口径修正
-
-步数仍要求 valid_fields.step=true，卡路里要求有限非负数；各自选择有效观测窗口。重复相同累计读数不增加读数差；按时间排序识别回退，不按文件位置或数值大小猜最新。数据超限仍拒绝全日汇总，损坏/缺失不补零。不改采集 CSV/数据库，也不迁移旧会话；旧消息中“上报值之和”是旧口径，复查需重新查询。验证与限制见 [修正记录](dev-notes/025-cumulative-step-calorie-readings.md)。本轮已按用户要求停止 Bot/采集，修复不自动重启。
-
-## 采集 R1–R3 验证
-
-配置/预检/进程监督与真实假子进程持续采集、Mock Telegram + native CodingSession 查询/取消/退出已离线覆盖；结果与限制见 [R3](dev-notes/020-integrated-collection-service.md)。这不是实际 MQTT/腕表、付费模型、医疗或隐私合规验收。
-
-## 健康 A–C 验证（历史结果）
-
-personal 离线测试 200 passed；新增源代码 strict mypy、Ruff/format 通过。包含真实原生扩展加载、只读打开范围/源树不变、配置正文注入、FakeProvider 顺序查询与虚构写工具拒绝；不包含真实采集数据、远程模型、服务启停或隐私合规认证。全仓回归结果见 [C devnote](dev-notes/016-health-persona-prompt.md)。
 
 ## S12–S13 验证（历史结果）
 

@@ -28,7 +28,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     exception_diagnostic,
 )
-from tau_personal.runtime.direct_queries import WAITING_USAGE, QueryOperation, execute_query
+from tau_personal.runtime.direct_queries import WAITING_USAGE, QueryOperation
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
 from tau_personal.runtime.memory_commands import execute_command, failure_text, parse_command
 from tau_personal.runtime.memory_consolidation import ConsolidationClient
@@ -44,12 +44,10 @@ HELP = (
     "/help /status /cancel /new /compact\n"
     "/waiting [cancel t3|m12]：本地查询/取消待办，不调用模型。\n"
     "/memory list|search|stats|rules：显式本地记忆管理；rule 候选须 confirm p编号。\n"
-    "/watch：本地直查采集状态，不调用模型。\n"
-    "/health YYYY-MM-DD [用户编号]：本地直查健康摘要，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
-    "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列/不停采集。\n"
-    "watch/health 使用独立只读队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
+    "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列。\n"
+    "waiting/memory 使用独立本地队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
     "定时模式须显式开启 runtime.alwayson_enabled；到期模型调用可能计费，必要时推送 Telegram。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
@@ -316,7 +314,7 @@ class Application:
                     ),
                 )
             return RunResult(False, WAITING_USAGE, Diagnostic(Stage.REQUEST, Reason.INVALID))
-        return await execute_query(self.settings.watch_data_root, kind, text)
+        return RunResult(False, "不支持此本地操作。", Diagnostic(Stage.REQUEST, Reason.INVALID))
 
     def _authorized(self, message: dict[str, Any]) -> bool:
         return self.source.authorized(message)
@@ -339,13 +337,11 @@ class Application:
             return
         pending, _ = self.store.counts()
         if (
-            kind in {"watch", "health", "memory"}
-            or kind == "prompt"
-            and not self.settings.alwayson_enabled
+            kind == "memory" or kind == "prompt" and not self.settings.alwayson_enabled
         ) and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
-        elif kind in {"watch", "health", "waiting", "memory"}:
+        elif kind in {"waiting", "memory"}:
             self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":

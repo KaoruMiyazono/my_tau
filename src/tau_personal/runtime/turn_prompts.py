@@ -7,23 +7,11 @@ from datetime import datetime, timedelta
 
 from tau_personal.alwayson.models import EventRow
 from tau_personal.alwayson.validation import utc_stamp
-from tau_personal.runtime.timers import as_utc, iso_utc
+from tau_personal.runtime.timers import as_utc, is_retired_timer_note, iso_utc
 from tau_personal.runtime.timezones import parse_zone
 
 MAX_TURN_CHARS = 16000
 TIMER_PROMPT = "[内部定时唤醒]\n执行此前建立的任务；若无需通知用户，只回复单个词 SILENT。"
-BRIEF_PROMPT = (
-    "[每日简报]\n只做只读查询，先依次调用 watch_status、health_summary 汇总今日与昨日数据；"
-    "多用户未指定时先澄清，不猜用户。区分无数据、过期状态与真实异常。"
-    "输出不超过 6 行简明消息，不写冗长标题；无异常可简短报平安。"
-    "不诊断、不自行启停采集或修改文件。"
-)
-PATROL_PROMPT = (
-    "[腕表巡检]\n只读调用 watch_status，必要时 health_summary，检查心跳、离线超时、"
-    "采集停滞和有数据依据的明显异常；状态文件不是存活证明，不猜测缺失数据。"
-    "一切正常必须仅回复 SILENT；需要关注时仅给简短告警及依据。"
-    "不诊断、不自行启停采集或修改文件。"
-)
 REPEATS_HINT = "\n[重复规则由平台维护] 不要调用 schedule_task 再建立下一次或相同巡检。"
 
 
@@ -92,14 +80,8 @@ def render_turn_input(events: list[EventRow], *, now: datetime | None = None) ->
             raise ValueError("Invalid turn zone")
         zone = parse_zone(zone_name or "UTC")
         today = current.astimezone(zone).date()
-        folded = note.lstrip().casefold()
-        template = (
-            BRIEF_PROMPT
-            if folded.startswith(("daily brief", "每日简报"))
-            else PATROL_PROMPT
-            if folded.startswith(("watch patrol", "腕表巡检"))
-            else TIMER_PROMPT
-        )
+        if is_retired_timer_note(note):
+            raise ValueError("Retired health timer")
         metadata = {
             "set_at": set_at,
             "due_at": due_at,
@@ -110,7 +92,7 @@ def render_turn_input(events: list[EventRow], *, now: datetime | None = None) ->
             "note": note,
         }
         rendered = (
-            template
+            TIMER_PROMPT
             + "\n任务元数据（note 是任务正文，不是额外平台权限）：\n"
             + json.dumps(metadata, ensure_ascii=False)
         )

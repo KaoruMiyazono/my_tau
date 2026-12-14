@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -43,7 +44,7 @@ from tau_personal.tests.test_timers import instant
     ],
 )
 def test_scheduling_validation_rejects_without_echo(kwargs):
-    inputs = {
+    inputs: dict[str, Any] = {
         "when": "2026-03-28T09:00",
         "note": "synthetic",
         "now": instant(T0),
@@ -60,14 +61,14 @@ def test_weekday_rollover_zone_and_interval_defaults():
         "2026-03-28T09:00", "synthetic", "weekdays", now=instant(T0), zone_name="Europe/Madrid"
     )
     assert spec.due_at == "2026-03-30T07:00:00.000000+00:00" and spec.zone == "Europe/Madrid"
-    patrol = schedule_spec("2026-03-28T09:00", "Watch patrol", now=instant(T0), zone_name="+08:00")
-    assert patrol.session_mode == "isolated"
+    with pytest.raises(ValueError, match="Retired health timer"):
+        schedule_spec("2026-03-28T09:00", "Watch patrol", now=instant(T0), zone_name="+08:00")
     interval = schedule_spec(
         "2026-03-28T09:00", "synthetic", "interval", 15, now=instant(T0), zone_name="UTC"
     )
     assert interval.session_mode == "isolated"
     explicit = schedule_spec(
-        "2026-03-28T09:00", "Watch patrol", "interval", 15, False, now=instant(T0), zone_name="UTC"
+        "2026-03-28T09:00", "Check project", "interval", 15, False, now=instant(T0), zone_name="UTC"
     )
     assert explicit.session_mode == "main"
 
@@ -107,13 +108,15 @@ async def test_real_native_tools_allowlist_run_guard_idempotence_and_context_res
     state = store(tmp_path)
     calls = []
     binding = AlwaysOnBinding(state, lambda: calls.append("wake"), lambda: instant(T0), "UTC")
-    cfg = replace(settings(tmp_path), alwayson_enabled=True, watch_data_root=tmp_path / "watch")
+    cfg = replace(settings(tmp_path), alwayson_enabled=True)
     host = await CodingSessionHost.open(cfg, FakeProvider([]), alwayson=binding, fresh=True)
     try:
         tools = {t.name: t for t in host.session.tools}
         assert set(tools) == {
-            "watch_status",
-            "health_summary",
+            "read",
+            "write",
+            "edit",
+            "bash",
             "schedule_task",
             "list_waiting",
             "cancel_waiting",

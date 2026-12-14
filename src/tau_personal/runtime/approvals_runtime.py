@@ -156,8 +156,7 @@ class ApprovalRuntime:
             or settings.trust_project
             or settings.cwd.resolve()
             != (self.store._requested_scope.workspace if self.store._requested_scope else None)
-            or settings.health_mode
-            and any(not tool.read_only for tool in self.registry.tools)
+            or settings.passive_web
         ):
             raise ApprovalFailure("contract")
 

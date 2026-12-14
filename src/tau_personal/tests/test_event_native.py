@@ -29,7 +29,7 @@ async def test_native_main_and_patrol_transcripts_are_disjoint_and_system_prompt
     ids = [
         enqueue(state, 1, text="MAIN_ONLY_SYNTHETIC"),
         enqueue(
-            state, 2, source="timer", mode="isolated", note="Watch patrol PATROL_ONLY_SYNTHETIC"
+            state, 2, source="timer", mode="isolated", note="Project review PATROL_ONLY_SYNTHETIC"
         ),
         enqueue(state, 3, text="NEXT_MAIN_SYNTHETIC"),
     ]

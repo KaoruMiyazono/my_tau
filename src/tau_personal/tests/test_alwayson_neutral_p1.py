@@ -23,6 +23,7 @@ from tau_personal.alwayson.models import (
     Delivery,
     EventRow,
     Repeat,
+    Route,
     SessionMode,
     Source,
     TimerRow,
@@ -370,6 +371,9 @@ class MemoryTimers:
 
     def advance_timer(self, timer_id: int, next_due_iso: str) -> bool:
         raise AssertionError("one-shot test must not advance")
+
+    def cancel_waiting_item(self, prefix: str, item_id: int, *, route: Route | None = None) -> bool:
+        raise AssertionError("normal timer must not be cancelled")
 
     def due_timers(self, now_iso: str, *, limit: int = 128) -> list[TimerRow]:
         return [self.timer] if not self.fired and self.timer.due_at <= now_iso else []

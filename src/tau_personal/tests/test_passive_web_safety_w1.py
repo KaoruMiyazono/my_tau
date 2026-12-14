@@ -1,13 +1,16 @@
-"""Passive lifecycle/capability safety, without sockets or actual health data."""
+"""Passive lifecycle and capability safety, without sockets."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from tau_agent.messages import ToolCall
+from tau_agent.messages import ToolCall, ToolResultMessage
+from tau_agent.provider_events import AssistantMessageEvent
 from tau_ai.fake import FakeProvider
 from tau_personal.alwayson.ports import Ingress
 from tau_personal.application.cli import process_lock
@@ -28,25 +31,22 @@ async def wait_done(runtime: PassiveWeb, ident: int) -> None:
             await asyncio.sleep(0.01)
 
 
-async def test_model_tool_call_without_current_request_consent_never_reads_data(
+async def test_model_cannot_use_native_shell_in_conversation_only_profile(
     tmp_path: Path,
 ) -> None:
     provider = FakeProvider(
-        [[done(ToolCall(id="read", name="x21_status", arguments={}))], [done(text="read refused")]]
+        [
+            [done(ToolCall(id="exec", name="bash", arguments={"command": "touch marker"}))],
+            [done(text="tool refused")],
+        ]
     )
     runtime = build(tmp_path, provider)
-    calls: list[int] = []
-
-    async def forbidden() -> str:
-        calls.append(1)
-        return "MUST_NOT_READ"
-
-    runtime.tools.status = forbidden
     await runtime.start()
     try:
         await collect(runtime, "request-001", "synthetic greeting")
-        assert not calls and "MUST_NOT_READ" not in repr(provider.calls)
-        assert "未确认" in repr(provider.calls[1][2])
+        result = provider.calls[1][2][-1]
+        assert isinstance(result, ToolResultMessage) and result.is_error
+        assert not (tmp_path / "workspace" / "marker").exists()
     finally:
         await runtime.aclose()
 
@@ -92,32 +92,34 @@ async def test_two_simultaneous_rooms_keep_distinct_native_histories_and_one_wor
 
 
 async def test_active_native_cancel_settles_without_replaying_model(tmp_path: Path) -> None:
-    provider = FakeProvider([[done(ToolCall(id="read", name="x21_status", arguments={}))]])
+    entered = asyncio.Event()
+
+    class Blocking(FakeProvider):
+        def stream_response(self, **kwargs: Any) -> AsyncIterator[AssistantMessageEvent]:
+            source = super().stream_response(**kwargs)
+
+            async def stream() -> AsyncIterator[AssistantMessageEvent]:
+                entered.set()
+                await asyncio.Event().wait()
+                async for event in source:
+                    yield event
+
+            return stream()
+
+    provider = Blocking([])
     runtime = build(tmp_path, provider)
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def slow_read() -> str:
-        entered.set()
-        await release.wait()
-        return "synthetic read only"
-
-    runtime.tools.status = slow_read
     await runtime.start()
-    task = asyncio.create_task(
-        collect(runtime, "request-001", "synthetic query", allow_health=True)
-    )
+    task = asyncio.create_task(collect(runtime, "request-001", "synthetic query"))
     try:
         async with asyncio.timeout(3):
             await entered.wait()
             runtime.cancel(runtime.sessions()[0]["session_id"])
-            release.set()
             events = await task
         assert events[-1]["status"] == "failed"  # Existing event mapping; not a no-effect claim.
         assert "取消" in str(events[-1]["text"])
         assert runtime.service.worker is not None and runtime.service.worker.active is None
         assert len(provider.calls) == 1
     finally:
-        release.set()
         await runtime.aclose()
         await asyncio.gather(task, return_exceptions=True)
 
@@ -138,7 +140,7 @@ async def test_consumed_source_failure_supervises_common_close_without_restart(
     async with asyncio.timeout(3):
         while not runtime.closed:
             await asyncio.sleep(0.01)
-    assert runtime.failed and not runtime.tools.active and calls == [1] and not provider.calls
+    assert runtime.failed and calls == [1] and not provider.calls
     assert runtime.supervisor is not None and runtime.supervisor.done()
     assert runtime.service.pollers and all(task.done() for task in runtime.service.pollers)
     with process_lock(tmp_path / "state"):
