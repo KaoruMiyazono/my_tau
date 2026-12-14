@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from tau_personal.alwayson.models import EventRow
 from tau_personal.alwayson.validation import utc_stamp
-from tau_personal.runtime.timers import as_utc, is_retired_timer_note, iso_utc
+from tau_personal.runtime.timers import as_utc, iso_utc
 from tau_personal.runtime.timezones import parse_zone
 
 MAX_TURN_CHARS = 16000
@@ -80,8 +80,6 @@ def render_turn_input(events: list[EventRow], *, now: datetime | None = None) ->
             raise ValueError("Invalid turn zone")
         zone = parse_zone(zone_name or "UTC")
         today = current.astimezone(zone).date()
-        if is_retired_timer_note(note):
-            raise ValueError("Retired health timer")
         metadata = {
             "set_at": set_at,
             "due_at": due_at,

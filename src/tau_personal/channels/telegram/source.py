@@ -108,10 +108,6 @@ class TelegramSource:
                 not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
             ):
                 text = args[0].strip() if args else ""
-            elif kind in {"watch", "health"}:
-                return VerifiedInbound(
-                    mid, "unsupported", "", rejection="腕表命令已停用；未调用模型。"
-                )
             elif kind == "session" and (
                 not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
             ):

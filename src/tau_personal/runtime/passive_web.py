@@ -120,7 +120,7 @@ class PassiveWeb:
             scope=ServiceScope(self.owner, self.settings.cwd),
             encode_delivery=Sender.encode_delivery,
         )
-        # Refuse the old health Web namespace before recovering or dispatching its work.
+        # Validate the instance binding before recovering or dispatching its work.
         service.store.register_instance(
             INSTANCE, "web", prepared[0].binding_ref, encode_delivery=Sender.encode_delivery
         )

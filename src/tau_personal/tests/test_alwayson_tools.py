@@ -61,8 +61,8 @@ def test_weekday_rollover_zone_and_interval_defaults():
         "2026-03-28T09:00", "synthetic", "weekdays", now=instant(T0), zone_name="Europe/Madrid"
     )
     assert spec.due_at == "2026-03-30T07:00:00.000000+00:00" and spec.zone == "Europe/Madrid"
-    with pytest.raises(ValueError, match="Retired health timer"):
-        schedule_spec("2026-03-28T09:00", "Watch patrol", now=instant(T0), zone_name="+08:00")
+    brief = schedule_spec("2026-03-28T09:00", "每日简报", now=instant(T0), zone_name="+08:00")
+    assert brief.note == "每日简报" and brief.session_mode == "main"
     interval = schedule_spec(
         "2026-03-28T09:00", "synthetic", "interval", 15, now=instant(T0), zone_name="UTC"
     )

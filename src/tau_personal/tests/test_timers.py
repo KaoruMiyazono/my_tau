@@ -45,15 +45,17 @@ def add_timer(
     return timer
 
 
-@pytest.mark.parametrize("note", ["腕表巡检 状态", "daily brief", "每日简报", "Watch patrol"])
-def test_due_legacy_health_timer_is_cancelled_not_dispatched(tmp_path: Path, note: str) -> None:
+@pytest.mark.parametrize("note", ["daily brief", "每日简报"])
+def test_named_brief_timer_fires_without_reinterpreting_note(tmp_path: Path, note: str) -> None:
     state = ChannelStore(tmp_path / "channel.sqlite3", binding=(123, 7, 7, "synthetic-workspace"))
     try:
         timer = add_timer(state, note=note)
-        assert not fire_timer(state, timer, instant("2026-03-20T08:00:00+00:00"))
+        assert fire_timer(state, timer, instant("2026-03-20T08:00:00+00:00"))
         saved = state.get_timer(timer.id)
-        assert saved is not None and saved.status == "cancelled" and saved.note == note
-        assert state.event_backlog() == 0 and state.next_timer_due() is None
+        assert saved is not None and saved.status == "fired" and saved.note == note
+        assert state.event_backlog() == 1 and state.next_timer_due() is None
+        event = state.claim_next_event()
+        assert event is not None and event.payload["note"] == note
     finally:
         state.aclose()
 

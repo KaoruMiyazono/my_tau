@@ -66,7 +66,6 @@ class Reason(StrEnum):
     BINDING = "Bot/owner/chat/cwd 绑定不同，不能混用状态目录"
     MISSING_SESSION = "已索引原生会话文件缺失，未偷偷新建替代"
     SESSION_TARGET = "会话编号不存在、已移除或不属于当前 Bot/工作目录，未切换"
-    RETIRED_HEALTH = "旧腕表配置已停用；请基于当前样例准备新配置，未启动"
 
 
 CONFIG_FIELDS = frozenset(
@@ -75,7 +74,6 @@ CONFIG_FIELDS = frozenset(
         "model",
         "runtime",
         "resources",
-        "collector",
         "memory",
         "memory.enabled",
         "memory.root",
@@ -92,8 +90,6 @@ CONFIG_FIELDS = frozenset(
         "model.max_output_tokens",
         "runtime.cwd",
         "runtime.data_dir",
-        "runtime.watch_data_root",
-        "runtime.system_prompt_file",
         "runtime.alwayson_enabled",
         "runtime.alwayson_timezone",
         "runtime.approvals_enabled",

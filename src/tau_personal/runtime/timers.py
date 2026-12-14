@@ -156,9 +156,6 @@ def fire_timer(
         ):
             raise ValueError("Timer route mismatch")
         insert_event = partial(store.insert_event, route=route)
-    if is_retired_timer_note(timer.note):
-        store.cancel_waiting_item("t", timer.id, route=route)
-        return False
     occurrence = latest_occurrence(timer, now)
     queued = False
     if occurrence is not None:
@@ -203,14 +200,6 @@ def fire_timer(
             raise ValueError("Missing next timer occurrence")
         store.advance_timer(timer.id, iso_utc(following))
     return queued
-
-
-def is_retired_timer_note(note: object) -> bool:
-    # These four prefixes selected health-only templates in old stores, even
-    # where the actual note made no mention of health. Never reinterpret them.
-    return isinstance(note, str) and note.lstrip().casefold().startswith(
-        ("daily brief", "每日简报", "watch patrol", "腕表巡检")
-    )
 
 
 async def wait_any(stop: asyncio.Event, wake: asyncio.Event, timeout: float) -> None:

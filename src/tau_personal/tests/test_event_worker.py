@@ -1,11 +1,8 @@
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Never
 
 import pytest
 
-from tau_personal.channels.telegram.store import ChannelStore
 from tau_personal.runtime.diagnostics import SafeFailure
 from tau_personal.runtime.host import RunResult
 from tau_personal.runtime.progress import Progress, ProgressKind
@@ -115,29 +112,6 @@ def worker_for(state, hosts, **kwargs):
     return Worker(
         state, None, event_factory=hosts.factory, now_fn=lambda: instant(T0), batch_wait=0, **kwargs
     )
-
-
-async def test_already_queued_legacy_health_timer_never_opens_a_host(tmp_path: Path) -> None:
-    state = ChannelStore(tmp_path / "channel.sqlite3", binding=(123, 7, 7, "synthetic-workspace"))
-
-    async def forbidden(mode: str, native: str | None) -> Never:
-        pytest.fail("Retired timer opened a native host")
-
-    retired = state.insert_event(
-        "timer", "timer:1", "isolated", "timer", timer_event(note="Watch patrol").payload, T0
-    )
-    assert retired is not None
-    worker = Worker(state, None, event_factory=forbidden, batch_wait=0)
-    try:
-        worker.start()
-        async with asyncio.timeout(3):
-            while (event := state.get_event(retired)) is not None and event.status != "cancelled":
-                await asyncio.sleep(0.01)
-        assert event is not None and event.status == "cancelled"
-        assert state.db.execute("SELECT COUNT(*) FROM runs").fetchone() == (0,)
-    finally:
-        await worker.aclose()
-        state.aclose()
 
 
 async def settled(worker, ids):

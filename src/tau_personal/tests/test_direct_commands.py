@@ -47,14 +47,12 @@ async def close(app, peer):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("command", ["/watch@test_bot", "/health 2026-03-27 u1", "/watch extra"])
-async def test_retired_watch_commands_are_rejected_locally_without_storing_arguments(
-    tmp_path, command
-):
+async def test_unknown_commands_are_rejected_locally_without_model(tmp_path, command):
     app, peer, provider = await opened(tmp_path)
     try:
         await app.handle(update(1, command))
         await app.handle(update(1, command))
-        assert "腕表命令已停用" in final(app, 1)
+        assert final(app, 1) == "不支持此命令/参数；用 /help 查看。"
         assert app.store.db.execute("SELECT status FROM requests WHERE id=1").fetchone() == (
             "rejected",
         )

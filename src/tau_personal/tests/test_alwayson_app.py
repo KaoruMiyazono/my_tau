@@ -145,7 +145,8 @@ async def test_waiting_cancel_works_with_feature_disabled_and_retained_task(tmp_
         await close(app, peer)
 
 
-async def test_native_schedule_then_timer_wakeup_silent_and_restart_no_redelivery(tmp_path):
+@pytest.mark.parametrize("note", ["Project review synthetic", "daily brief", "每日简报"])
+async def test_native_schedule_then_timer_wakeup_silent_and_restart_no_redelivery(tmp_path, note):
     provider = FakeProvider(
         [
             [
@@ -156,7 +157,7 @@ async def test_native_schedule_then_timer_wakeup_silent_and_restart_no_redeliver
                             name="schedule_task",
                             arguments={
                                 "when": "2026-03-27T08:00:00Z",
-                                "note": "Project review synthetic",
+                                "note": note,
                                 "isolated": True,
                             },
                         )
@@ -182,6 +183,7 @@ async def test_native_schedule_then_timer_wakeup_silent_and_restart_no_redeliver
         await until(lambda: app.store.get_timer(1).status == "fired")
         await idle(app)
         assert len(provider.calls) == 3 and app.store.current_session == main
+        assert any(note in getattr(msg, "text", "") for msg in provider.calls[2][2])
         assert app.store.patrol_session and app.store.patrol_session != main
         assert app.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == before
         assert not await app.send_one()

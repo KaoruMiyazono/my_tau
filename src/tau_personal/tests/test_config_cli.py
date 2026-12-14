@@ -5,6 +5,7 @@ import pytest
 
 from tau_personal.application.cli import main, process_lock
 from tau_personal.application.config import ConfigError, load_config
+from tau_personal.runtime.diagnostics import Reason
 
 
 def config_file(tmp_path: Path) -> Path:
@@ -69,19 +70,22 @@ def test_invalid_config_has_no_secret_error_body(tmp_path, old, new):
 @pytest.mark.parametrize(
     ("field", "tail"),
     [
-        ("runtime.watch_data_root", 'watch_data_root = "SYNTHETIC_PRIVATE"'),
-        ("runtime.system_prompt_file", 'system_prompt_file = "SYNTHETIC_PRIVATE.md"'),
-        ("collector", "[collector]\nenabled = false"),
+        ("runtime", 'watch_data_root = "SYNTHETIC_PRIVATE"'),
+        ("runtime", 'system_prompt_file = "SYNTHETIC_PRIVATE.md"'),
+        (None, "[collector]\nenabled = false"),
     ],
 )
-def test_old_health_config_fails_closed_even_when_collector_disabled(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str, tail: str
+def test_unknown_tables_and_keys_use_standard_config_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str | None, tail: str
 ) -> None:
     path = config_file(tmp_path)
     path.write_text(path.read_text() + tail + "\n")
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert caught.value.diagnostic.reason == Reason.CONFIG
+    assert caught.value.diagnostic.field == field
     assert main(["--config", str(path), "--check-config"]) == 1
-    output = capsys.readouterr().err
-    assert field in output and "旧腕表配置已停用" in output and "SYNTHETIC" not in output
+    assert "SYNTHETIC" not in capsys.readouterr().err
     assert not (tmp_path / "state").exists()
 
 

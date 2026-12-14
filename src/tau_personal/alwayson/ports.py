@@ -11,7 +11,6 @@ from tau_personal.alwayson.models import (
     Delivery,
     IngressReceipt,
     PreparedSource,
-    Route,
     SendOutcome,
     SessionMode,
     Source,
@@ -72,10 +71,6 @@ class TimerStore(Protocol):
     ) -> int | None: ...
 
     def mark_timer_fired(self, timer_id: int) -> bool: ...
-
-    def cancel_waiting_item(
-        self, prefix: str, item_id: int, *, route: Route | None = None
-    ) -> bool: ...
 
     def advance_timer(self, timer_id: int, next_due_iso: str) -> bool: ...
 

@@ -42,13 +42,6 @@ def load_config(path: Path) -> Config:
         data = tomllib.loads(raw)
     except ValueError:
         raise ConfigError(reason=Reason.TOML) from None
-    runtime = data.get("runtime", {})
-    if "collector" in data:
-        raise ConfigError("collector", Reason.RETIRED_HEALTH)
-    if isinstance(runtime, dict):
-        for key in ("watch_data_root", "system_prompt_file"):
-            if key in runtime:
-                raise ConfigError(f"runtime.{key}", Reason.RETIRED_HEALTH)
     expected = {
         "telegram": {"token", "user_id", "chat_id"},
         "model": {"api_key", "name", "base_url", "context_window_tokens", "max_output_tokens"},
@@ -83,7 +76,8 @@ def load_config(path: Path) -> Config:
         if not isinstance(table, dict) or set(table) - keys:
             raise ConfigError(name)
 
-    approvals = data.get("runtime", {}).get("approvals_enabled", False)
+    runtime = data.get("runtime", {})
+    approvals = runtime.get("approvals_enabled", False)
     if type(approvals) is not bool:
         raise ConfigError("runtime.approvals_enabled", Reason.INVALID)
     if approvals:

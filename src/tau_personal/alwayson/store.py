@@ -279,7 +279,7 @@ class PlatformStore(AlwaysOnStore):
                             "重启恢复：本地查询/待办操作未运行或结果未确认；"
                             "未自动重新读取或取消，未调用模型。"
                         )
-                        if kind in {"watch", "health", "waiting"}
+                        if kind == "waiting"
                         else "重启恢复：请求未运行或执行结果未确认；未自动重新运行模型/工具。"
                     ),
                 )

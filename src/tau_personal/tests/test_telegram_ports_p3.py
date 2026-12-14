@@ -78,8 +78,8 @@ async def test_source_rejects_untrusted_protocol_fields_before_ingress(
     ("text", "operation", "normalized"),
     [
         ("plain", "prompt", "plain"),
-        ("/watch@Test_Bot", "unsupported", ""),
-        ("/health 2026-03-27 u1", "unsupported", ""),
+        ("/watch@Test_Bot", "unsupported", "/watch@Test_Bot"),
+        ("/health 2026-03-27 u1", "unsupported", "/health 2026-03-27 u1"),
         ("/waiting", "waiting", ""),
         ("/waiting cancel t1", "waiting", "cancel t1"),
         ("/memory stats", "memory", "stats"),
@@ -105,7 +105,7 @@ async def test_command_parser_is_protocol_only(
     source.username = "test_bot"
     parsed = source.parse(message(text))
     assert parsed is not None and parsed.operation == operation and parsed.text == normalized
-    assert source.parse(message("/watch@another_bot")) is None
+    assert source.parse(message("/help@another_bot")) is None
 
 
 @pytest.mark.anyio

@@ -67,12 +67,12 @@ async def test_passive_real_native_text_stream_never_thinking_or_coding_tools(
         await runtime.aclose()
 
 
-async def test_legacy_health_tool_call_cannot_execute(
+async def test_unregistered_tool_call_cannot_execute(
     tmp_path: Path,
 ) -> None:
     provider = FakeProvider(
         [
-            [done(ToolCall(id="read", name="x21_status", arguments={}))],
+            [done(ToolCall(id="read", name="unregistered_tool", arguments={}))],
             [done(text="synthetic result")],
         ]
     )
@@ -80,7 +80,7 @@ async def test_legacy_health_tool_call_cannot_execute(
     await runtime.start()
     try:
         events = await collect(runtime, "request-001", "synthetic status")
-        assert "x21_status" in repr(provider.calls[1][2])
+        assert "unregistered_tool" in repr(provider.calls[1][2])
         assert not provider.calls[0][3] and not provider.calls[1][3]
         assert events[-1]["text"] == "synthetic result" and len(provider.calls) == 2
         assert runtime.service.worker is not None and runtime.service.worker.host is not None
@@ -142,7 +142,7 @@ async def test_unknown_room_cannot_select_an_arbitrary_native_id(tmp_path: Path)
         await runtime.aclose()
 
 
-async def test_passive_web_refuses_legacy_health_route_without_consuming_its_events(
+async def test_passive_web_refuses_mismatched_binding_without_consuming_its_events(
     tmp_path: Path,
 ) -> None:
     provider = FakeProvider([])
@@ -161,7 +161,7 @@ async def test_passive_web_refuses_legacy_health_route_without_consuming_its_eve
     store = open_store()
     try:
         store.register_instance(
-            INSTANCE, "web", "passive-web-v1", encode_delivery=Sender.encode_delivery
+            INSTANCE, "web", "different-web-binding", encode_delivery=Sender.encode_delivery
         )
         room = "w_" + "1" * 32
         route = store.conversation(INSTANCE, room, room)

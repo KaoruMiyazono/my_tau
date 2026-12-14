@@ -61,7 +61,7 @@ def test_plain_messages_are_joined_verbatim_without_system_template():
     ).startswith("/skill:")
 
 
-@pytest.mark.parametrize("note", ["synthetic reminder", "汇总项目进展"])
+@pytest.mark.parametrize("note", ["synthetic reminder", "汇总项目进展", "daily brief", "每日简报"])
 def test_dynamic_timer_templates_and_repeat_hint_are_not_copied_into_note(note):
     event = timer_event(note=note, repeat="daily")
     rendered = render_turn_input([event], now=instant(T2))
@@ -69,12 +69,6 @@ def test_dynamic_timer_templates_and_repeat_hint_are_not_copied_into_note(note):
     assert event.payload["note"] == note and event.payload["repeat"] == "daily"
     assert T0 in rendered and T1 in rendered and T2 in rendered
     assert "2026-03-27" in rendered and "2026-03-26" in rendered
-
-
-@pytest.mark.parametrize("note", ["DAILY BRIEF", "每日简报 项目", "wAtCh PaTrOl", "腕表巡检"])
-def test_legacy_health_timer_never_renders_a_model_turn(note: str) -> None:
-    with pytest.raises(ValueError, match="Retired health timer"):
-        render_turn_input([timer_event(note=note)])
 
 
 def test_current_local_day_is_not_the_stale_scheduled_day():

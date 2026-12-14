@@ -25,7 +25,7 @@ from tau_personal.runtime.diagnostics import (
 from tau_personal.runtime.direct_queries import QueryOperation
 from tau_personal.runtime.host import CodingSessionHost, Operation, RunResult
 from tau_personal.runtime.progress import MAX_PROGRESS_NOTICES, Progress, ProgressKind
-from tau_personal.runtime.timers import WaitFn, is_retired_timer_note, iso_utc, utc_now, wait_any
+from tau_personal.runtime.timers import WaitFn, iso_utc, utc_now, wait_any
 from tau_personal.runtime.turn_prompts import MAX_TURN_CHARS, is_silent, render_turn_input
 
 JobOperation = Operation | QueryOperation
@@ -659,9 +659,6 @@ class Worker:
                 if isinstance(flow, ApprovalFlow) and flow.has_work():
                     continue
                 await self._wait(self.stop_event, self.wake_event, 30.0)
-                continue
-            if first.source == "timer" and is_retired_timer_note(first.payload.get("note")):
-                self.store.mark_events([first.id], "cancelled")
                 continue
             events = [first]
             admitting = False
