@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,9 @@ def _load_profile(tau_home: Path, agents_home: Path, cwd: Path) -> McpConfig:
     return config
 
 
+load_headless_profile = _load_profile
+
+
 # 更新 Tau TUI 侧边栏中的 MCP 连接数与缓存工具数状态栏
 def _update_sidebar(context: Any, manager: McpServerManager) -> None:
     ui = getattr(context, "ui", None)
@@ -121,6 +125,8 @@ def create_mcp_extension(
     *,
     session_factory: SessionFactory | None = None,
     headless_profile: bool = False,
+    bind_headless: Callable[[McpServerManager], None] | None = None,
+    unbind_headless: Callable[[], Awaitable[None]] | None = None,
 ) -> Any:
     """Create a ``setup(tau)`` function, with optional ``session_factory`` for tests."""
 
@@ -133,7 +139,7 @@ def create_mcp_extension(
 
         def config_for(tau_home: Path, agents_home: Path, cwd: Path) -> McpConfig:
             if headless_profile:
-                return _load_profile(tau_home, agents_home, cwd)
+                return load_headless_profile(tau_home, agents_home, cwd)
             return load_mcp_config(tau_home=tau_home, agents_home=agents_home, cwd=cwd)
 
         initial_config = config_for(paths.home, paths.agents_home, Path.cwd())
@@ -231,6 +237,8 @@ def create_mcp_extension(
             _update_sidebar(context, manager)
 
             lifecycle.start()
+            if headless_profile and bind_headless is not None:
+                bind_headless(manager)
 
             if any(
                 cfg.lifecycle in ("eager", "keep-alive") and manager.is_server_blocked(cfg) is None
@@ -243,6 +251,8 @@ def create_mcp_extension(
         # 会话关闭钩子：停止后台巡检、移除侧边栏并有界关闭所有 MCP 连接
         async def _on_session_shutdown(event: Any, context: Any) -> None:
             del event
+            if headless_profile and unbind_headless is not None:
+                await unbind_headless()
             await lifecycle.stop()
             for task in list(background_tasks):
                 task.cancel()

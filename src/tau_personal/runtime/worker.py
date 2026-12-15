@@ -7,7 +7,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from tau_personal.alwayson.approval_guards import require_runtime_safe
 from tau_personal.alwayson.models import EventRow, Route, SessionMode, Source
@@ -32,7 +32,7 @@ JobOperation = Operation | QueryOperation
 EventFactory = Callable[[SessionMode, str | None], Awaitable[CodingSessionHost]]
 RoutedFactory = Callable[[Route, SessionMode, str | None], Awaitable[CodingSessionHost]]
 _AGENT_OPERATIONS = frozenset({"prompt", "compact", "new", "resume"})
-_QUERY_OPERATIONS = frozenset({"waiting", "memory"})
+_QUERY_OPERATIONS = frozenset(get_args(QueryOperation))
 
 
 @dataclass(frozen=True, slots=True)

@@ -37,6 +37,7 @@ from tau_personal.runtime.diagnostics import (
     Stage,
     model_diagnostic,
 )
+from tau_personal.runtime.mcp_environment import McpBinding, mcp_environment
 from tau_personal.runtime.memory_consolidation import ConsolidationClient, ConsolidationOwner
 from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_recall import user_turn
@@ -116,6 +117,16 @@ class HostSettings:
     @property
     def tau_paths(self) -> TauPaths:
         return TauPaths(home=self.data_dir / "tau", agents_home=self.data_dir / "agents")
+
+    @property
+    def headless_mcp_enabled(self) -> bool:
+        if not self.extensions_enabled or not self.extension_paths:
+            return False
+        try:
+            official = _PERSONAL_MCP_ENTRY.resolve(strict=True)
+            return any(path.resolve() == official for path in self.extension_paths)
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def __post_init__(self) -> None:
         if self.profile not in ("personal", "coding"):
@@ -228,6 +239,7 @@ class CodingSessionHost:
         self.paths = settings.tau_paths
         self.manager = SessionManager(self.paths)
         self.session: CodingSession
+        self._mcp: tuple[CodingSession, McpBinding] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
         self.preview_warnings = 0
@@ -389,11 +401,13 @@ class CodingSessionHost:
             project_extensions_enabled=settings.project_extensions_enabled,
             auto_compact_enabled=settings.auto_compact_enabled,
         )
-        prepared = (
-            await self._prepare_native(config, consolidation=owner)
-            if owner
-            else await self._prepare_native(config)
-        )
+        mcp = McpBinding() if settings.headless_mcp_enabled else None
+        with mcp_environment(mcp):
+            prepared = (
+                await self._prepare_native(config, consolidation=owner)
+                if owner
+                else await self._prepare_native(config)
+            )
         try:
             session = await prepared.adopt()
         except BaseException:
@@ -437,7 +451,14 @@ class CodingSessionHost:
         except BaseException:
             await session.aclose()
             raise
+        self._mcp = (session, mcp) if mcp is not None else None
         return session
+
+    @property
+    def mcp_binding(self) -> McpBinding | None:
+        if self._closed or self._mcp is None or self._mcp[0] is not self.session:
+            return None
+        return self._mcp[1]
 
     async def _prepare_native(
         self, config: CodingSessionConfig, *, consolidation: ConsolidationOwner | None = None
@@ -653,6 +674,7 @@ class CodingSessionHost:
             raise RuntimeError("Drain the owner task before closing CodingSession")
         if not self._closed:
             self._closed = True
+            self._mcp = None  # The extension revokes and drains its own binding before closing.
             try:
                 await self.session.aclose()
             finally:

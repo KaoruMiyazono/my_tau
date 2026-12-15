@@ -30,6 +30,7 @@ from tau_personal.runtime.diagnostics import (
 )
 from tau_personal.runtime.direct_queries import WAITING_USAGE, QueryOperation
 from tau_personal.runtime.host import CodingSessionHost, HostSettings, Operation, RunResult
+from tau_personal.runtime.mcp_commands import run_mcp_command
 from tau_personal.runtime.memory_commands import execute_command, failure_text, parse_command
 from tau_personal.runtime.memory_consolidation import ConsolidationClient
 from tau_personal.runtime.memory_gate import GateClient
@@ -44,10 +45,11 @@ HELP = (
     "/help /status /cancel /new /compact\n"
     "/waiting [cancel t3|m12]：本地查询/取消待办，不调用模型。\n"
     "/memory list|search|stats|rules：显式本地记忆管理；rule 候选须 confirm p编号。\n"
+    "/mcp status / /mcp reconnect [服务名]：本地查看或刷新只读 MCP，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
     "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列。\n"
-    "waiting/memory 使用独立本地队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
+    "waiting/memory/mcp 使用独立本地队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
     "定时模式须显式开启 runtime.alwayson_enabled；到期模型调用可能计费，必要时推送 Telegram。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
@@ -264,6 +266,9 @@ class Application:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
 
     async def _query(self, kind: QueryOperation, text: str) -> RunResult:
+        if kind == "mcp":
+            host = self.worker.host if self.worker is not None else None
+            return await run_mcp_command(self.settings, host, text)
         if kind == "memory":
             if self.memory is None:
                 return RunResult(False, "记忆未启用；未调用模型，未创建记忆库。")
@@ -337,11 +342,11 @@ class Application:
             return
         pending, _ = self.store.counts()
         if (
-            kind == "memory" or kind == "prompt" and not self.settings.alwayson_enabled
+            kind in {"memory", "mcp"} or kind == "prompt" and not self.settings.alwayson_enabled
         ) and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
-        elif kind in {"waiting", "memory"}:
+        elif kind in {"waiting", "memory", "mcp"}:
             self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":

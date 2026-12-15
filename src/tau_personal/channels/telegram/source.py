@@ -12,7 +12,7 @@ from tau_personal.alwayson.models import PreparedSource, Principal, VerifiedInbo
 from tau_personal.alwayson.ports import Ingress
 from tau_personal.alwayson.schema import DEFAULT_INSTANCE
 from tau_personal.channels.telegram.client import TelegramClient, TelegramError
-from tau_personal.runtime.direct_queries import WAITING_USAGE
+from tau_personal.runtime.direct_queries import MCP_USAGE, WAITING_USAGE, parse_mcp_command
 from tau_personal.runtime.memory_commands import USAGE as MEMORY_USAGE
 from tau_personal.runtime.memory_commands import parse_command
 
@@ -108,6 +108,14 @@ class TelegramSource:
                 not args or re.fullmatch(r"cancel [tmr][1-9][0-9]{0,18}", args[0].strip())
             ):
                 text = args[0].strip() if args else ""
+            elif kind == "mcp":
+                command = (
+                    parse_mcp_command(args[0]) if args and text.splitlines() == [text] else None
+                )
+                if command is None:
+                    return VerifiedInbound(mid, "unsupported", "", rejection=MCP_USAGE)
+                action, server = command
+                text = action if server is None else f"{action} {server}"
             elif kind == "session" and (
                 not args or re.fullmatch(r"[1-9][0-9]{0,5}", args[0].strip())
             ):

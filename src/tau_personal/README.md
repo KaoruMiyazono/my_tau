@@ -262,7 +262,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除。已运行的旧进程不会因切分支自动变化，不要同时轮询同一 Token。
 
-`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/waiting` 和 `/memory` 使用独立本地队列；`/cancel` 绕过 FIFO，只取消当前 Agent 操作；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/waiting`、`/memory` 和 `/mcp` 运维子命令使用独立本地队列；`/cancel` 绕过 FIFO，只取消当前 Agent 操作；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 ## 本地命令
 
@@ -297,8 +297,15 @@ project_extensions_enabled = false
 
 本地做配置结构检查时用 `PYTHONPATH=src:. uv run --locked --extra mcp python -m tau_personal --config 私有配置.toml --check-config`；
 这**不**读取 MCP JSON、不验证服务。实际启动沿用上面的模块入口和显式许可，同样加 `PYTHONPATH=src:.` 和 `--extra mcp`。
-Telegram 不转发 `/mcp`、`/mcp-auth` 或任意扩展命令。模型可用 `mcp({})` 列出配置的 `server/tool`（按服务名、工具配置顺序排列，不连接服务器），再以精确 `server`、`tool` 和可选 `args` 对象调用。它不提供 `search`、`describe` 或显式 `connect`，也不读取服务器 Prompts/Resources、不发布工作区 Roots，
+模型可用 `mcp({})` 列出配置的 `server/tool`（按服务名、工具配置顺序排列，不连接服务器），再以精确 `server`、`tool` 和可选 `args` 对象调用。模型工具不提供 `search`、`describe` 或显式 `connect`，也不读取服务器 Prompts/Resources、不发布工作区 Roots，
 交互式 Elicitation 拒绝；被动 Web 和受管审批 Profile 不因此获得 MCP 权限。
+
+Telegram 只支持以下两个 owner 私聊运维子命令，支持 `/mcp@Bot用户名`：
+
+- `/mcp status`：只读取配置或当前主会话连接状态，不连接 MCP，也不打开旧会话。
+- `/mcp reconnect [服务名]`：仅操作当前已打开的主会话。指定服务时仅刷新该服务，省略时按服务名依次刷新全部。没有会话或配置无效时拒绝；有效配置若与当前会话不同，须先重新打开会话。已连接的服务刷新握手工具目录，不强制断开；未连接的服务会建立连接。报告固定结果和目录工具数，不输出端点、凭证或原始异常。
+
+两条命令走独立本地队列，不调用模型、不写入原生对话、不受 `/cancel` 影响；重启不自动重连。不会转发通用 `/mcp` TUI 处理器，也不支持 `/mcp-auth`、修改配置或其他子命令。
 
 只配可信服务：参数会外发到 MCP，工具结果可能进入模型、原生会话和 Telegram；较长文本的完整结果可能写入临时文件。
 本地 stdio 服务仍有宿主进程权限，不是沙箱；只传其显式环境以及 SDK 的基础环境，而非整个 Bot 环境。
