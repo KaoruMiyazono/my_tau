@@ -1,8 +1,8 @@
 """HTTP ingest receiver for Apple Watch data (Health Auto Export & iOS Shortcuts).
 
 Authenticates requests with a local Bearer token (`0600`), upserts daily
-summaries (including sleep stages) and workouts into local SQLite WAL storage,
-and pairs with `apple_health_readonly_mcp.py`.
+summaries (including sleep stages), per-timestamp metric series, and workouts
+into local SQLite WAL storage, and pairs with `apple_health_readonly_mcp.py`.
 """
 
 from __future__ import annotations
@@ -99,6 +99,27 @@ def _ensure_storage() -> str:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS metric_samples (
+                metric TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                date TEXT NOT NULL,
+                value REAL,
+                min_val REAL,
+                max_val REAL,
+                units TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (metric, timestamp)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_metric_samples_lookup
+            ON metric_samples(metric, date, timestamp)
+            """
+        )
         conn.commit()
     finally:
         conn.close()
@@ -137,6 +158,11 @@ def _extract_date(raw: Any) -> str:
     if DATE_RE.fullmatch(text):
         return text
     return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def _extract_timestamp(raw: Any, fallback_date: str) -> str:
+    text = str(raw or "").strip()
+    return text if len(text) >= 10 else fallback_date
 
 
 def _energy_to_kcal(value: Any, units: str) -> float | None:
@@ -224,6 +250,10 @@ def _upsert_daily_row(conn: sqlite3.Connection, row: dict[str, Any], updated_at:
 def _ingest_auto_export(data: dict[str, Any]) -> dict[str, Any]:
     updated_at = datetime.now(UTC).isoformat(timespec="seconds")
     by_date: dict[str, dict[str, Any]] = {}
+    hr_accum: dict[str, tuple[list[float], list[float], list[float]]] = {}
+    hrv_accum: dict[str, list[float]] = {}
+    spo2_accum: dict[str, list[float]] = {}
+    sample_rows: list[tuple[str, str, str, float | None, float | None, float | None, str]] = []
 
     def bucket(day: str) -> dict[str, Any]:
         return by_date.setdefault(day, {"date": day})
@@ -242,37 +272,50 @@ def _ingest_auto_export(data: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(pt, dict):
                     continue
                 day = _extract_date(pt.get("date"))
+                ts = _extract_timestamp(pt.get("date"), day)
                 row = bucket(day)
                 if name == "step_count":
                     val = _parse_num(pt.get("qty"))
                     if val is not None:
                         row["steps"] = round(float(row.get("steps") or 0.0) + val, 2)
+                        sample_rows.append(("steps", ts, day, val, None, None, "count"))
                 elif name == "active_energy":
                     val = _energy_to_kcal(pt.get("qty"), units)
                     if val is not None:
                         row["active_kcal"] = round(float(row.get("active_kcal") or 0.0) + val, 2)
+                        sample_rows.append(("active_energy", ts, day, val, None, None, "kcal"))
                 elif name == "resting_heart_rate":
                     val = _parse_num(pt.get("qty"))
                     if val is not None:
                         row["resting_hr"] = val
+                        sample_rows.append(("resting_hr", ts, day, val, None, None, "bpm"))
                 elif name in {"heart_rate_variability", "heart_rate_variability_sdnn"}:
                     val = _parse_num(pt.get("qty"))
                     if val is not None:
-                        row["hrv_ms"] = val
+                        hrv_accum.setdefault(day, []).append(val)
+                        sample_rows.append(("hrv", ts, day, val, None, None, "ms"))
                 elif name in {"blood_oxygen_saturation", "oxygen_saturation"}:
                     val = _parse_num(pt.get("qty"), percent=True)
                     if val is not None:
-                        row["spo2"] = val
+                        spo2_accum.setdefault(day, []).append(val)
+                        sample_rows.append(("spo2", ts, day, val, None, None, "%"))
                 elif name == "heart_rate":
                     avg_v = _parse_num(pt.get("Avg") or pt.get("avg") or pt.get("qty"))
                     min_v = _parse_num(pt.get("Min") or pt.get("min"))
                     max_v = _parse_num(pt.get("Max") or pt.get("max"))
+                    avgs, mins, maxs = hr_accum.setdefault(day, ([], [], []))
                     if avg_v is not None:
-                        row["hr_avg"] = avg_v
+                        avgs.append(avg_v)
                     if min_v is not None:
-                        row["hr_min"] = min_v
+                        mins.append(min_v)
+                    elif avg_v is not None:
+                        mins.append(avg_v)
                     if max_v is not None:
-                        row["hr_max"] = max_v
+                        maxs.append(max_v)
+                    elif avg_v is not None:
+                        maxs.append(avg_v)
+                    if avg_v is not None or min_v is not None or max_v is not None:
+                        sample_rows.append(("heart_rate", ts, day, avg_v, min_v, max_v, "bpm"))
                 elif name == "sleep_analysis":
                     total = _sleep_to_hours(
                         pt.get("totalSleep") or pt.get("asleep") or pt.get("qty"), units
@@ -291,6 +334,21 @@ def _ingest_auto_export(data: dict[str, Any]) -> dict[str, Any]:
                         row["sleep_core_hours"] = core
                     if awake is not None:
                         row["sleep_awake_hours"] = awake
+
+    for day, (avgs, mins, maxs) in hr_accum.items():
+        row = bucket(day)
+        if avgs:
+            row["hr_avg"] = round(sum(avgs) / len(avgs), 1)
+        if mins:
+            row["hr_min"] = min(mins)
+        if maxs:
+            row["hr_max"] = max(maxs)
+    for day, vals in hrv_accum.items():
+        if vals:
+            bucket(day)["hrv_ms"] = round(sum(vals) / len(vals), 1)
+    for day, vals in spo2_accum.items():
+        if vals:
+            bucket(day)["spo2"] = round(sum(vals) / len(vals), 1)
 
     workout_rows: list[tuple[Any, ...]] = []
     workouts = data.get("workouts")
@@ -326,6 +384,22 @@ def _ingest_auto_export(data: dict[str, Any]) -> dict[str, Any]:
     try:
         for row in by_date.values():
             _upsert_daily_row(conn, row, updated_at)
+        for m_name, ts, day, val, min_v, max_v, unit in sample_rows:
+            conn.execute(
+                """
+                INSERT INTO metric_samples (
+                    metric, timestamp, date, value, min_val, max_val, units, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(metric, timestamp) DO UPDATE SET
+                    value = COALESCE(excluded.value, metric_samples.value),
+                    min_val = COALESCE(excluded.min_val, metric_samples.min_val),
+                    max_val = COALESCE(excluded.max_val, metric_samples.max_val),
+                    units = COALESCE(excluded.units, metric_samples.units),
+                    updated_at = excluded.updated_at
+                """,
+                (m_name, ts, day, val, min_v, max_v, unit, updated_at),
+            )
         for wid, day, w_name, start, end, dur, kcal, dist, hr in workout_rows:
             conn.execute(
                 """
@@ -352,6 +426,7 @@ def _ingest_auto_export(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "format": "health_auto_export",
         "days_updated": sorted(by_date),
+        "samples_updated": len(sample_rows),
         "workouts_updated": len(workout_rows),
         "updated_at": updated_at,
     }

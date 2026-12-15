@@ -1,4 +1,4 @@
-"""Read-only stdio MCP server for synced Apple Watch health summaries and workouts.
+"""Read-only stdio MCP server for synced Apple Watch health summaries, series, and workouts.
 
 Reads strictly via SQLite read-only URI (`?mode=ro`) from the database populated
 by `apple_health_ingest.py`. All tools declare `read_only_hint=True` and
@@ -20,6 +20,9 @@ from mcp.server.stdio import stdio_server
 
 DB_PATH = Path(os.environ.get("APPLE_HEALTH_DB", "/root/.apple-health-data/health.db"))
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+ALLOWED_SERIES_METRICS = frozenset(
+    {"heart_rate", "hrv", "spo2", "resting_hr", "steps", "active_energy"}
+)
 
 
 def _open_ro() -> sqlite3.Connection:
@@ -154,6 +157,38 @@ async def main() -> None:
                         "default": 10,
                     }
                 },
+                "additionalProperties": False,
+            },
+            annotations=ro,
+        ),
+        types.Tool(
+            name="get_metric_series",
+            description=(
+                "Read intra-day / per-timestamp time-series samples for a metric "
+                "(heart_rate, hrv, spo2, resting_hr, steps, active_energy) on a given date "
+                "(defaults to the latest available date for that metric)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "metric": {
+                        "type": "string",
+                        "enum": sorted(ALLOWED_SERIES_METRICS),
+                        "description": "Metric name to inspect.",
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Optional date in YYYY-MM-DD format.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 48,
+                        "description": "Maximum sample points to return.",
+                    },
+                },
+                "required": ["metric"],
                 "additionalProperties": False,
             },
             annotations=ro,
@@ -293,6 +328,97 @@ async def main() -> None:
                     if r["avg_hr"] is not None:
                         bits.append(f"avgHR {_fmt_val(r['avg_hr'], ' bpm', 0)}")
                     lines.append("- " + " · ".join(bits))
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text="\n".join(lines))], is_error=False
+                )
+
+            if req_params.name == "get_metric_series":
+                metric = str(args.get("metric", "")).strip().lower()
+                if metric not in ALLOWED_SERIES_METRICS:
+                    raise ValueError(f"Unsupported metric: {metric}")
+                raw_date = args.get("date")
+                raw_limit = args.get("limit", 48)
+                limit = (
+                    max(1, min(200, raw_limit))
+                    if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                    else 48
+                )
+                with _open_ro() as conn:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metric_samples'"
+                    ).fetchone()
+                    if not has_table:
+                        return types.CallToolResult(
+                            content=[
+                                types.TextContent(type="text", text="No time-series samples yet.")
+                            ],
+                            is_error=False,
+                        )
+                    if raw_date is not None and str(raw_date).strip():
+                        target = str(raw_date).strip()
+                        if not DATE_RE.fullmatch(target):
+                            raise ValueError("date must be YYYY-MM-DD")
+                    else:
+                        latest = conn.execute(
+                            "SELECT date FROM metric_samples WHERE metric = ? "
+                            "ORDER BY date DESC LIMIT 1",
+                            (metric,),
+                        ).fetchone()
+                        if latest is None:
+                            return types.CallToolResult(
+                                content=[
+                                    types.TextContent(
+                                        type="text", text=f"No samples found for {metric}."
+                                    )
+                                ],
+                                is_error=False,
+                            )
+                        target = str(latest["date"])
+                    all_rows = conn.execute(
+                        "SELECT timestamp, value, min_val, max_val, units FROM metric_samples "
+                        "WHERE metric = ? AND date = ? ORDER BY timestamp ASC",
+                        (metric, target),
+                    ).fetchall()
+                if not all_rows:
+                    return types.CallToolResult(
+                        content=[
+                            types.TextContent(
+                                type="text", text=f"No {metric} samples found for {target}."
+                            )
+                        ],
+                        is_error=False,
+                    )
+                vals = [float(r["value"]) for r in all_rows if r["value"] is not None]
+                mins = [
+                    float(r["min_val"]) if r["min_val"] is not None else float(r["value"])
+                    for r in all_rows
+                    if r["min_val"] is not None or r["value"] is not None
+                ]
+                maxs = [
+                    float(r["max_val"]) if r["max_val"] is not None else float(r["value"])
+                    for r in all_rows
+                    if r["max_val"] is not None or r["value"] is not None
+                ]
+                unit = str(all_rows[0]["units"] or "")
+                summary = (
+                    f"{metric} on {target} ({len(all_rows)} samples): "
+                    f"avg={_fmt_val(sum(vals) / len(vals) if vals else None, unit, 1)}, "
+                    f"min={_fmt_val(min(mins) if mins else None, unit, 1)}, "
+                    f"max={_fmt_val(max(maxs) if maxs else None, unit, 1)}"
+                )
+                shown = all_rows[-limit:]
+                lines = [summary]
+                if len(all_rows) > limit:
+                    lines.append(f"(Showing latest {limit} of {len(all_rows)} samples)")
+                for r in shown:
+                    if r["min_val"] is not None or r["max_val"] is not None:
+                        lines.append(
+                            f"- {r['timestamp']}: avg={_fmt_val(r['value'], unit, 1)} "
+                            f"(min={_fmt_val(r['min_val'], '', 1)}, "
+                            f"max={_fmt_val(r['max_val'], '', 1)})"
+                        )
+                    else:
+                        lines.append(f"- {r['timestamp']}: {_fmt_val(r['value'], unit, 1)}")
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text="\n".join(lines))], is_error=False
                 )
