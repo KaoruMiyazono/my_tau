@@ -262,11 +262,13 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 检查配置完全离线，不验证密钥或实际模型能力，不建立状态目录、不装载原生扩展/Skills。启动会联网查询 Telegram 身份和 webhook；已有 webhook 拒绝，不删除。已运行的旧进程不会因切分支自动变化，不要同时轮询同一 Token。
 
-`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/waiting`、`/memory` 和 `/mcp` 运维子命令使用独立本地队列；`/cancel` 绕过 FIFO，只取消当前 Agent 操作；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
+`/help`、`/status`、`/session` 不调用模型、不打开尚未加载的会话；`/waiting`、`/memory`、`/usage` 和 `/mcp` 运维子命令使用独立本地队列；`/cancel` 绕过 FIFO，只取消当前 Agent 操作；普通文本、`/new`、`/compact`、`/resume` 共用 Agent 的一 active + 8 pending。默认模式队列只在内存，重启不重跑 accepted/started 请求；主动模式从 events 恢复已知未执行的 pending，已有 run 的未知执行仍不重跑。摘要可能有费用；原生压缩保留约 20000 近期 token，短历史可能没有可压缩边界。
 
 ## 本地命令
 
 `/waiting` 和 `/waiting cancel t3`（或 `m12`）列出或取消待办，不读待发正文、不经模型。`/memory` 的常规命令也只做本地操作；单独授权的 `consolidate` 是例外。支持自己的 Bot suffix，例如 `/waiting@your_bot`。
+
+`/usage [1-20]` 默认显示最近 5 轮。只读统计当前主会话（未打开时取本工作目录最新可见的已索引会话）已落盘的当前分支：模型请求、工具调用频次、压缩、Token 和缓存命中率。正常输出只含统计，不回显对话、thinking、工具参数或结果。缓存未上报显示「未上报/不适用」，不会误报为 0%。记忆辅助用量请看 `/memory stats`。此命令不打开会话、不调用模型；正在执行的用量若尚未落盘，不会出现在统计中。
 
 本地队列独立于 Agent（1 active + 8 pending），仍要求 owner 私聊并走同一去重和 outbox。命令及结果不进入原生对话；结果仍经 Telegram 并保留在渠道记录。`/cancel` 不取消本地操作，投递未知不重做操作。
 

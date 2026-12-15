@@ -278,6 +278,10 @@ class PlatformStore(AlwaysOnStore):
                         else "重启恢复：本地 MCP 操作未运行或结果未确认；未自动重连，未调用模型。"
                         if kind == "mcp"
                         else (
+                            "重启恢复：本地会话统计未运行或结果未确认；未自动重新读取，未调用模型。"
+                        )
+                        if kind == "usage"
+                        else (
                             "重启恢复：本地查询/待办操作未运行或结果未确认；"
                             "未自动重新读取或取消，未调用模型。"
                         )

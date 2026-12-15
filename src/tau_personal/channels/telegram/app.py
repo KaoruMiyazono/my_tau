@@ -37,6 +37,7 @@ from tau_personal.runtime.memory_gate import GateClient
 from tau_personal.runtime.memory_runtime import MemoryRuntime
 from tau_personal.runtime.session_listing import list_sessions_text
 from tau_personal.runtime.timers import TimerLoop, WaitFn, iso_utc, wait_any
+from tau_personal.runtime.usage_commands import read_usage
 from tau_personal.runtime.waiting import cancel_waiting, format_waiting_text, list_waiting
 from tau_personal.runtime.worker import EventFactory, Worker
 
@@ -47,9 +48,11 @@ HELP = (
     "/memory list|search|stats|rules：显式本地记忆管理；rule 候选须 confirm p编号。\n"
     "/mcp status / /mcp reconnect [服务名]：本地查看或刷新只读 MCP，不调用模型。\n"
     "/session [页码]：固定短编号的会话列表；/resume 编号：排队恢复。\n"
+    "/usage [1-20]：本地读取当前或最近会话的统计，默认最近 5 轮，不调用模型。\n"
     "/skill:development-workflow 任务描述：原生开发流 Skill（需先安装并启用）。\n"
     "new/compact/resume 与普通请求共用队列；/cancel 只取消当前 Agent 任务，不清空队列。\n"
-    "waiting/memory/mcp 使用独立本地队列，不进入原生对话；结果经 Telegram 发送并保留在渠道记录。\n"
+    "waiting/memory/mcp/usage 使用独立本地队列，不进入原生对话；"
+    "结果经 Telegram 发送并保留在渠道记录。\n"
     "定时模式须显式开启 runtime.alwayson_enabled；到期模型调用可能计费，必要时推送 Telegram。\n"
     "原生摘要/恢复可能产生额外模型用量。工具是宿主权限，不是沙箱。"
 )
@@ -266,6 +269,15 @@ class Application:
             raise SafeFailure(exception_diagnostic(error, Stage.STATE)) from None
 
     async def _query(self, kind: QueryOperation, text: str) -> RunResult:
+        if kind == "usage":
+            assert self.store is not None
+            host = self.worker.host if self.worker is not None else None
+            return await read_usage(
+                self.settings,
+                text,
+                current_id=host.session.session_id if host is not None else None,
+                visible=self.store.legacy_session_visible,
+            )
         if kind == "mcp":
             host = self.worker.host if self.worker is not None else None
             return await run_mcp_command(self.settings, host, text)
@@ -342,11 +354,13 @@ class Application:
             return
         pending, _ = self.store.counts()
         if (
-            kind in {"memory", "mcp"} or kind == "prompt" and not self.settings.alwayson_enabled
+            kind in {"memory", "mcp", "usage"}
+            or kind == "prompt"
+            and not self.settings.alwayson_enabled
         ) and pending >= 32:
             if self.store.claim(mid, "backpressure", text) == "new":
                 self.store.finish(mid, "rejected", "发送积压；本次未执行，请稍后使用新的消息重试。")
-        elif kind in {"waiting", "memory", "mcp"}:
+        elif kind in {"waiting", "memory", "mcp", "usage"}:
             self.query_worker.submit(mid, cast(QueryOperation, kind), text)
         elif kind == "session":
             if self.store.claim(mid, "session", str(page)) == "new":
