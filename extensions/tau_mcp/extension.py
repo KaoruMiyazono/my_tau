@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +19,56 @@ from .proxy_tool import build_mcp_proxy_tool
 from .trust import ProjectTrustStore
 from .types import McpConfig
 
+_HEADLESS_MAX_SERVERS = 8
+_HEADLESS_MAX_TOOLS_PER_SERVER = 16
+_HEADLESS_MAX_TOOLS = 64
+_HEADLESS_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _headless_allowlists(raw: object) -> dict[str, tuple[str, ...]] | None:
+    # The general loader can discard malformed names and normalize lifecycle fields.
+    # Reject that input in the isolated profile rather than load a partial allowlist.
+    if not isinstance(raw, dict):
+        return None
+    settings = raw.get("settings", {})
+    servers = raw.get("mcpServers")
+    if (
+        not isinstance(settings, dict)
+        or settings.get("directTools", False) is not False
+        or not isinstance(servers, dict)
+        or not 1 <= len(servers) <= _HEADLESS_MAX_SERVERS
+    ):
+        return None
+    result: dict[str, tuple[str, ...]] = {}
+    for name, entry in servers.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            return None
+        tools = entry.get("includeTools")
+        if (
+            not isinstance(tools, list)
+            or not 1 <= len(tools) <= _HEADLESS_MAX_TOOLS_PER_SERVER
+            or not all(
+                isinstance(tool, str) and _HEADLESS_TOOL_NAME.fullmatch(tool) for tool in tools
+            )
+            or len(set(tools)) != len(tools)
+            or entry.get("excludeTools", []) != []
+            or (entry.get("directTools", False) is not False and entry.get("directTools") != [])
+            or entry.get("lifecycle", "lazy") != "lazy"
+        ):
+            return None
+        result[name] = tuple(tools)
+    return result if sum(map(len, result.values())) <= _HEADLESS_MAX_TOOLS else None
+
 
 def _load_profile(tau_home: Path, agents_home: Path, cwd: Path) -> McpConfig:
     # Explicit isolated profile: never discover global or project MCP files.
     path = tau_home / "mcp-headless.json"
-    if not path.is_file() or path.is_symlink():
-        return McpConfig()
     try:
+        if path.is_symlink() or not path.is_file():
+            return McpConfig()
+        allowlists = _headless_allowlists(json.loads(path.read_text(encoding="utf-8")))
+        if allowlists is None:
+            return McpConfig()
         config = load_mcp_config(
             tau_home=tau_home,
             agents_home=agents_home,
@@ -31,19 +76,23 @@ def _load_profile(tau_home: Path, agents_home: Path, cwd: Path) -> McpConfig:
             extra_config_files=((path, "user"),),
             strict_approval=True,
         )
-    except (OSError, ValueError):
+        if path.is_symlink():
+            return McpConfig()
+    except (OSError, ValueError, OverflowError, RecursionError):
         return McpConfig()
-    if config.diagnostics or len(config.servers) != 1 or config.settings.direct_tools:
-        return McpConfig()
-    server = next(iter(config.servers.values()))
     if (
-        server.disabled
-        or server.lifecycle != "lazy"
-        or server.direct_tools
-        or server.oauth is not None
-        or len(server.include_tools) != 1
-        or not server.include_tools[0].isascii()
-        or not all(char.isalnum() or char in "_-" for char in server.include_tools[0])
+        config.diagnostics
+        or config.settings.direct_tools
+        or config.servers.keys() != allowlists.keys()
+        or any(
+            server.disabled
+            or server.lifecycle != "lazy"
+            or server.direct_tools
+            or server.oauth is not None
+            or server.exclude_tools
+            or server.include_tools != allowlists[name]
+            for name, server in config.servers.items()
+        )
     ):
         return McpConfig()
     return config

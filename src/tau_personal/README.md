@@ -274,7 +274,7 @@ PYTHONPATH=src uv run python -m tau_personal --config tau-personal-coding.toml -
 
 ## 可选：Telegram 只读 MCP
 
-默认未启用。仅使用下列 Personal Agent 入口，不要在 Bot 里直接加载通用
+默认未启用。`profile = "personal"`（Karo）和 `profile = "coding"` 都可使用。仅使用下列隔离入口，不要在 Bot 里直接加载通用
 `extensions/tau_mcp/`（通用入口另有用户/项目配置发现和交互命令）。从仓库根安装可选依赖：
 
 ```bash
@@ -290,17 +290,14 @@ project_extensions_enabled = false
 ```
 
 将 [公开样例](examples/mcp-headless.json) 复制为 Bot 的 `<runtime.data_dir>/tau/mcp-headless.json`，
-权限设为 `0600`，由操作者明确选择一台受信服务及一个确实没有写入/执行副作用的工具。
-配置文件不要提交；样例域名 `.invalid` 不会连到真实服务。此入口不读取通用用户/项目 MCP 配置；
-仅允许一台 lazy 服务和一个精确 `includeTools` 名称，不支持通配符、Direct Tools 或 OAuth。
-必须在实时工具目录中标注 `readOnlyHint: true`，且不能标注 `destructiveHint: true`；
-注解是服务自报，不证明工具真的只读。缺少 `approveTools` 默认要求批准，非法策略导致配置拒绝；
-在 headless 环境，匹配到需要批准的调用直接拒绝。样例的 `"none"` 只适用于你已核验并显式允许的那个工具。
+权限设为 `0600`，由操作者选定受信的 lazy 服务，并为每台填写确实无写入或执行副作用的 `includeTools` 白名单。
+允许 **1–8 台服务、每台 1–16 个工具、全文件最多 64 个工具**。工具名必须是精确且不重复的 ASCII 标识符（字母、数字、`_`、`-`）；不能使用通配符或非空 `excludeTools`。禁用服务、非 lazy、Direct Tools、OAuth、超限及配置诊断均导致**整文件拒绝**，不加载其中看似合法的服务。此入口拒绝符号链接，不读取通用用户/项目 MCP 配置。配置文件不要提交；样例 `.invalid` 域名是占位符。
+
+每次调用都依据该连接的实时握手工具目录检查 `readOnlyHint: true`，并拒绝 `destructiveHint: true`。注解是服务自报，不证明工具真的只读。缺少 `approveTools` 默认要求批准，非法策略使整文件拒绝；需审批的调用在 headless 环境中拒绝。样例的 `"none"` 只适用于你已核验并显式允许的只读工具。
 
 本地做配置结构检查时用 `PYTHONPATH=src:. uv run --locked --extra mcp python -m tau_personal --config 私有配置.toml --check-config`；
 这**不**读取 MCP JSON、不验证服务。实际启动沿用上面的模块入口和显式许可，同样加 `PYTHONPATH=src:.` 和 `--extra mcp`。
-Telegram 不转发 `/mcp`、`/mcp-auth` 或任意扩展命令。可用普通消息要求调用配置的工具；模型可用 `mcp({})` 查看已配置名称，
-再用精确 `server` / `tool` / `args` 调用。此模式不读取服务器 Prompts/Resources、不发布工作区 Roots，
+Telegram 不转发 `/mcp`、`/mcp-auth` 或任意扩展命令。模型可用 `mcp({})` 列出配置的 `server/tool`（按服务名、工具配置顺序排列，不连接服务器），再以精确 `server`、`tool` 和可选 `args` 对象调用。它不提供 `search`、`describe` 或显式 `connect`，也不读取服务器 Prompts/Resources、不发布工作区 Roots，
 交互式 Elicitation 拒绝；被动 Web 和受管审批 Profile 不因此获得 MCP 权限。
 
 只配可信服务：参数会外发到 MCP，工具结果可能进入模型、原生会话和 Telegram；较长文本的完整结果可能写入临时文件。

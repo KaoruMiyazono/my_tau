@@ -1,10 +1,17 @@
 {
   "mcpServers": {
-    "catalog": {
-      "url": "https://mcp.example.invalid/mcp",
+    "calendar": {
+      "url": "https://calendar.example.invalid/mcp",
       "transport": "streamable-http",
       "lifecycle": "lazy",
-      "includeTools": ["lookup"],
+      "includeTools": ["list_events", "get_event"],
+      "approveTools": "none"
+    },
+    "notes": {
+      "url": "https://notes.example.invalid/mcp",
+      "transport": "streamable-http",
+      "lifecycle": "lazy",
+      "includeTools": ["list_notes", "get_note"],
       "approveTools": "none"
     }
   }

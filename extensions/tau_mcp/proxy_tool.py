@@ -421,10 +421,14 @@ def _build_headless_tool(manager: McpServerManager) -> AgentTool:
         if signal is not None and signal.is_cancelled():
             return deny("MCP call cancelled before execution.")
         if not arguments:
-            cfg = next(iter(manager.config.servers.values()), None)
+            tools = [
+                f"{name}/{tool}"
+                for name, cfg in sorted(manager.config.servers.items())
+                for tool in cfg.include_tools
+            ]
             text = (
-                f"Configured read-only MCP tool: {cfg.name}/{cfg.include_tools[0]}"
-                if cfg is not None
+                "Configured read-only MCP tools:\n" + "\n".join(tools)
+                if tools
                 else "MCP profile unavailable."
             )
             return AgentToolResult(content=[TextContent(text=text)])
@@ -434,7 +438,7 @@ def _build_headless_tool(manager: McpServerManager) -> AgentTool:
         if (
             cfg is None
             or tool is None
-            or cfg.include_tools != (tool,)
+            or tool not in cfg.include_tools
             or arguments.keys() - {"server", "tool", "args"}
             or not isinstance(args, dict)
         ):
@@ -456,8 +460,8 @@ def _build_headless_tool(manager: McpServerManager) -> AgentTool:
         name="mcp",
         label="MCP",
         description=(
-            "Use {} to see the configured read-only MCP tool. "
-            "Invoke it with the exact server and tool names and an optional args object."
+            "Use {} to list the configured read-only MCP tools. "
+            "Invoke a tool with the exact server and tool names and an optional args object."
         ),
         parameters={
             "type": "object",
@@ -466,6 +470,7 @@ def _build_headless_tool(manager: McpServerManager) -> AgentTool:
                 "tool": {"type": "string"},
                 "args": {"type": "object"},
             },
+            "anyOf": [{"maxProperties": 0}, {"required": ["server", "tool"]}],
             "additionalProperties": False,
         },
         execute_fn=execute,
