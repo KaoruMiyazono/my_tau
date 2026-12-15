@@ -239,6 +239,7 @@ class Application:
             service.worker = Worker(
                 service.store,
                 None,
+                timeout=self.settings.turn_timeout_seconds,
                 event_factory=self.event_factory,
                 now_fn=self._now,
                 wait_fn=self.wait_fn,
@@ -255,7 +256,12 @@ class Application:
                 service.store, service.timer_loop.wake, self._now, self.settings.alwayson_timezone
             )
         else:
-            service.worker = Worker(service.store, self.factory, resume_factory=self.resume_factory)
+            service.worker = Worker(
+                service.store,
+                self.factory,
+                timeout=self.settings.turn_timeout_seconds,
+                resume_factory=self.resume_factory,
+            )
         service.query_worker = Worker(service.store, None, query=self._query)
 
     async def start(self) -> None:

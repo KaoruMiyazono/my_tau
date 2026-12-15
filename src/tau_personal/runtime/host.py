@@ -113,6 +113,7 @@ class HostSettings:
     memory: MemoryConfig | None = None
     passive_web: bool = False
     profile: Profile = "coding"  # Preserve direct SDK callers; Telegram TOML requires selection.
+    turn_timeout_seconds: int = 180
 
     @property
     def tau_paths(self) -> TauPaths:
@@ -131,6 +132,8 @@ class HostSettings:
     def __post_init__(self) -> None:
         if self.profile not in ("personal", "coding"):
             raise ValueError("Invalid runtime.profile")
+        if type(self.turn_timeout_seconds) is not int or not 1 <= self.turn_timeout_seconds <= 3600:
+            raise ValueError("Invalid runtime.turn_timeout_seconds")
         if (
             type(self.passive_web) is not bool
             or self.passive_web

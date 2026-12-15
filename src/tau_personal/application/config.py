@@ -58,6 +58,7 @@ def load_config(path: Path) -> Config:
             "alwayson_enabled",
             "alwayson_timezone",
             "approvals_enabled",
+            "turn_timeout_seconds",
         },
         "memory": {
             "enabled",
@@ -243,6 +244,7 @@ def load_config(path: Path) -> Config:
         alwayson_timezone=timezone,
         memory=memory,
         profile=cast(Profile, profile),
+        turn_timeout_seconds=integer("runtime", "turn_timeout_seconds", 180, maximum=3600),
     )
     token = text("telegram", "token")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", token):
